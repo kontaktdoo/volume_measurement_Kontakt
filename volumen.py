@@ -21,6 +21,7 @@ from lib.config import CalibConfig, DbscanParams, IcpParams, load_config, save_c
 from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
 from lib.merge_marker import merge_marker
+from lib.merge_robot import merge_robot
 from lib.plane import (
     adjust_rotation_interactive,
     pick_plane_interactive,
@@ -40,22 +41,14 @@ from lib.volume import (
 # ----------------------------------------------------------------------- helpers
 
 
-def _strategy_merger(strategy: str):
-    if strategy == "marker":
-        return merge_marker
-    raise NotImplementedError(f"strategy={strategy!r} lands in a later milestone")
-
-
 def _parse_skip(raw: str | None) -> set[int]:
     if not raw:
         return set()
     return {int(x) for x in raw.replace(",", " ").split()}
 
 
-def _run_merge(cfg: CalibConfig, run_dir: str):
-    merger = _strategy_merger(cfg.strategy)
-    return merger(
-        run_dir,
+def _run_merge(cfg: CalibConfig, run_dir: str, poses_file: str | None = None):
+    common = dict(
         voxel_size=cfg.icp.voxel_size,
         icp_threshold=cfg.icp.threshold,
         icp_max_iteration=cfg.icp.max_iteration,
@@ -63,6 +56,15 @@ def _run_merge(cfg: CalibConfig, run_dir: str):
         use_icp=cfg.icp.enabled,
         skip_indices=set(cfg.skip_scans),
     )
+    if cfg.strategy == "marker":
+        return merge_marker(run_dir, **common)
+    if cfg.strategy == "robot":
+        if not poses_file:
+            raise ValueError(
+                "strategy='robot' requires --poses path/to/pozicije.txt"
+            )
+        return merge_robot(run_dir, poses_file=poses_file, **common)
+    raise NotImplementedError(f"strategy={cfg.strategy!r}")
 
 
 def _apply_plane_crop(
@@ -130,7 +132,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print("=" * 72)
 
     # 1. merge
-    result = _run_merge(cfg, args.run)
+    result = _run_merge(cfg, args.run, poses_file=args.poses)
     merged = result.cloud
     print(f"\nMerged cloud: {len(merged.points)} points. Close window to continue.")
     display = copy.deepcopy(merged)
@@ -292,7 +294,7 @@ def cmd_measure(args: argparse.Namespace) -> None:
     print(f"           strategy={cfg.strategy}  icp={cfg.icp.enabled}  skip={cfg.skip_scans or 'none'}")
     print("=" * 72)
 
-    result = _run_merge(cfg, args.run)
+    result = _run_merge(cfg, args.run, poses_file=args.poses)
     merged = result.cloud
 
     # Sanity: show the merged AABB so we can tell if it's in the same frame
@@ -352,6 +354,176 @@ def cmd_measure(args: argparse.Namespace) -> None:
         )
 
 
+# ----------------------------------------------------------------------- compare
+
+
+def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict:
+    """Run the full pipeline on one run and return a row of results.
+
+    Mirrors `cmd_measure` but returns data instead of printing/showing."""
+    try:
+        result = _run_merge(cfg, run_dir, poses_file=poses_file)
+    except Exception as e:
+        return {
+            "volume_mL": float("nan"),
+            "volume_m3": float("nan"),
+            "merged_pts": 0,
+            "cluster_pts": 0,
+            "icp_mean_fitness": float("nan"),
+            "icp_mean_rmse": float("nan"),
+            "status": f"merge failed: {e}",
+        }
+
+    merged = result.cloud
+    aligned = copy.deepcopy(merged).transform(cfg.plane_T)
+    aabb = o3d.geometry.AxisAlignedBoundingBox(cfg.crop_min, cfg.crop_max)
+    cropped = aligned.crop(aabb)
+    if len(cropped.points) < 10:
+        return {
+            "volume_mL": float("nan"),
+            "volume_m3": float("nan"),
+            "merged_pts": len(merged.points),
+            "cluster_pts": 0,
+            "icp_mean_fitness": result.mean_fitness,
+            "icp_mean_rmse": result.mean_rmse,
+            "status": "empty after crop",
+        }
+    largest = cluster_largest(
+        cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points
+    )
+    if len(largest.points) < 10:
+        return {
+            "volume_mL": float("nan"),
+            "volume_m3": float("nan"),
+            "merged_pts": len(merged.points),
+            "cluster_pts": len(largest.points),
+            "icp_mean_fitness": result.mean_fitness,
+            "icp_mean_rmse": result.mean_rmse,
+            "status": "no cluster",
+        }
+    v = volume_delaunay(largest)
+    return {
+        "volume_mL": v["mL"],
+        "volume_m3": v["m3"],
+        "merged_pts": len(merged.points),
+        "cluster_pts": len(largest.points),
+        "icp_mean_fitness": result.mean_fitness,
+        "icp_mean_rmse": result.mean_rmse,
+        "status": "ok",
+    }
+
+
+def _with_icp(cfg: CalibConfig, enabled: bool) -> CalibConfig:
+    """Return a copy of cfg with icp.enabled overridden."""
+    import dataclasses
+    return dataclasses.replace(cfg, icp=dataclasses.replace(cfg.icp, enabled=enabled))
+
+
+def cmd_compare(args: argparse.Namespace) -> None:
+    """Loop over runs × (marker/robot configs) × (icp on/off); write CSV + summary."""
+    import csv
+    from collections import defaultdict
+
+    variants: list[tuple[CalibConfig, str]] = []
+    if args.config_marker:
+        variants.append((load_config(args.config_marker), "marker"))
+    if args.config_robot:
+        variants.append((load_config(args.config_robot), "robot"))
+    if not variants:
+        raise SystemExit("must provide --config-marker and/or --config-robot")
+    if any(label == "robot" for _, label in variants) and not args.poses:
+        raise SystemExit("--poses path/to/pozicije.txt is required when --config-robot is used")
+
+    icp_modes = ["on", "off"] if args.icp == "both" else [args.icp]
+
+    rows: list[dict] = []
+    total = len(variants) * len(icp_modes) * len(args.runs)
+    n = 0
+    print("\n" + "=" * 72)
+    print(f"  COMPARE — {len(args.runs)} runs × {len(variants)} strateg{'y' if len(variants)==1 else 'ies'} × {len(icp_modes)} icp setting(s) = {total} measurements")
+    print("=" * 72)
+
+    for cfg_base, label in variants:
+        for icp_mode in icp_modes:
+            cfg = _with_icp(cfg_base, icp_mode == "on")
+            # Tell the user the strategy's own stored strategy matches the label
+            if cfg.strategy != label:
+                print(
+                    f"[warn] {label} config has strategy={cfg.strategy!r}; "
+                    f"using it as {label!r}"
+                )
+            for run in args.runs:
+                n += 1
+                run_name = Path(run).name
+                print(f"\n[{n}/{total}]  {run_name}  strategy={label}  icp={icp_mode}")
+                r = _measure_one(cfg, run, args.poses)
+                r.update(run=run_name, strategy=label, icp=icp_mode)
+                rows.append(r)
+                vol = r["volume_mL"]
+                vol_str = f"{vol:.4f} mL" if np.isfinite(vol) else "  —     "
+                print(
+                    f"  → {vol_str}   "
+                    f"fitness={r['icp_mean_fitness']:.3f}  rmse={r['icp_mean_rmse']:.5f}  "
+                    f"status={r['status']}"
+                )
+
+    # CSV
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    columns = [
+        "run", "strategy", "icp",
+        "volume_mL", "volume_m3",
+        "merged_pts", "cluster_pts",
+        "icp_mean_fitness", "icp_mean_rmse",
+        "status",
+    ]
+    with open(out_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=columns)
+        w.writeheader()
+        for row in rows:
+            w.writerow({c: row.get(c, "") for c in columns})
+    print(f"\nWrote {len(rows)} rows → {out_path}")
+
+    # Grouped summary
+    print("\n" + "=" * 88)
+    print("  SUMMARY (volumes in mL)")
+    print("=" * 88)
+    hdr = (
+        f"{'strategy':>9} {'icp':>4} {'N_ok':>5} | "
+        f"{'mean':>10} {'std':>8} {'min':>10} {'max':>10} "
+        f"{'spread':>8} {'rel_%':>7} | "
+        f"{'fit':>6} {'rmse_mm':>8}"
+    )
+    print(hdr)
+    print("-" * len(hdr))
+
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in rows:
+        groups[(r["strategy"], r["icp"])].append(r)
+
+    for (strategy, icp), grp in sorted(groups.items()):
+        ok = [r for r in grp if r["status"] == "ok" and np.isfinite(r["volume_mL"])]
+        if not ok:
+            print(f"{strategy:>9} {icp:>4} {0:>5} | no valid measurements")
+            continue
+        vols = np.array([r["volume_mL"] for r in ok])
+        mean = float(vols.mean())
+        std = float(vols.std(ddof=1)) if len(vols) > 1 else 0.0
+        mn, mx = float(vols.min()), float(vols.max())
+        spread = mx - mn
+        rel = 100.0 * spread / mean if mean else 0.0
+        fit = float(np.mean([r["icp_mean_fitness"] for r in ok if np.isfinite(r["icp_mean_fitness"])])) if icp == "on" else float("nan")
+        rmse = float(np.mean([r["icp_mean_rmse"] for r in ok if np.isfinite(r["icp_mean_rmse"])])) * 1000 if icp == "on" else float("nan")
+        fit_s = f"{fit:6.3f}" if np.isfinite(fit) else "  —  "
+        rmse_s = f"{rmse:7.3f}" if np.isfinite(rmse) else "   —   "
+        print(
+            f"{strategy:>9} {icp:>4} {len(ok):>5} | "
+            f"{mean:>10.4f} {std:>8.4f} {mn:>10.4f} {mx:>10.4f} "
+            f"{spread:>8.4f} {rel:>6.3f}% | "
+            f"{fit_s} {rmse_s}"
+        )
+
+
 # ----------------------------------------------------------------------- inspect
 
 
@@ -370,10 +542,11 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     """Diagnostic: rainbow-colored merge with optional step-by-step viz."""
     skip = _parse_skip(args.skip)
     print("=" * 72, flush=True)
-    print("  volumen INSPECT  (build tag: inspect-v2, with color legend + skip)", flush=True)
+    print("  volumen INSPECT  (build tag: inspect-v3, marker+robot strategies)", flush=True)
     print("=" * 72, flush=True)
     print(f"  run            : {args.run}", flush=True)
     print(f"  strategy       : {args.strategy}", flush=True)
+    print(f"  poses          : {args.poses or 'n/a'}", flush=True)
     print(f"  use_icp        : {not args.no_icp}", flush=True)
     print(f"  step_viz       : {args.step_viz}", flush=True)
     print(f"  skip           : {sorted(skip) or 'none'}", flush=True)
@@ -381,9 +554,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"  voxel_size     : {args.voxel_size}", flush=True)
     print(flush=True)
 
-    merger = _strategy_merger(args.strategy)
-    result = merger(
-        args.run,
+    common_kwargs = dict(
         voxel_size=args.voxel_size,
         icp_threshold=args.icp_threshold,
         icp_max_iteration=args.icp_iter,
@@ -393,6 +564,14 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         rainbow=True,
         skip_indices=skip,
     )
+    if args.strategy == "marker":
+        result = merge_marker(args.run, **common_kwargs)
+    elif args.strategy == "robot":
+        if not args.poses:
+            raise SystemExit("--poses path/to/pozicije.txt is required for --strategy robot")
+        result = merge_robot(args.run, poses_file=args.poses, **common_kwargs)
+    else:
+        raise SystemExit(f"Unknown strategy: {args.strategy}")
     print("\n--- per-pair stats ---")
     print(f"{'pair':>8}  {'fitness':>8}  {'rmse':>10}  note")
     for s in result.icp_stats:
@@ -429,8 +608,9 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["calibrate"],
         help="Interactive one-time configuration → saves YAML",
     )
-    s.add_argument("--run", required=True, help="Run folder with mark_sc*.ply")
-    s.add_argument("--strategy", choices=["marker"], default="marker")
+    s.add_argument("--run", required=True, help="Run folder with mark_sc*.ply / cam_sc*.ply")
+    s.add_argument("--strategy", choices=["marker", "robot"], default="marker")
+    s.add_argument("--poses", help="RAPID poses file (pozicije.txt) — required for --strategy robot")
     s.add_argument("--out", default="configs/calib.yaml", help="YAML config output path")
     s.add_argument("--skip", help="Comma/space-separated scan numbers to exclude (1-based)")
     s.add_argument("--dbscan-eps", type=float, default=0.003, help="DBSCAN eps (m)")
@@ -444,10 +624,27 @@ def build_parser() -> argparse.ArgumentParser:
         "measure",
         help="Non-interactive: reads YAML, applies saved setup, prints volume",
     )
-    m.add_argument("--run", required=True, help="Run folder with mark_sc*.ply")
+    m.add_argument("--run", required=True, help="Run folder")
     m.add_argument("--config", required=True, help="YAML config from `setup`")
+    m.add_argument("--poses", help="RAPID poses file (required for robot strategy)")
     m.add_argument("--show", action="store_true", help="Pop a final window with the measured cavity")
     m.set_defaults(func=cmd_measure)
+
+    # compare — batch over multiple runs × strategy × icp on/off
+    c = sub.add_parser(
+        "compare",
+        help="Batch-measure multiple runs (optionally both strategies × both ICP settings) and write CSV",
+    )
+    c.add_argument("--runs", nargs="+", required=True, help="Run folders")
+    c.add_argument("--config-marker", help="YAML config calibrated on marker scans")
+    c.add_argument("--config-robot", help="YAML config calibrated on robot-kinematics scans")
+    c.add_argument("--poses", help="RAPID poses file (required if --config-robot given)")
+    c.add_argument(
+        "--icp", choices=["both", "on", "off"], default="both",
+        help="Test ICP on, off, or both (default)",
+    )
+    c.add_argument("--out", default="results/compare.csv", help="CSV output path")
+    c.set_defaults(func=cmd_compare)
 
     # diagnose — cross-run scan-by-scan comparison
     g = sub.add_parser(
@@ -466,7 +663,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Diagnostic merge: step-by-step viz, rainbow colors, per-pair stats",
     )
     d.add_argument("--run", required=True)
-    d.add_argument("--strategy", choices=["marker"], default="marker")
+    d.add_argument("--strategy", choices=["marker", "robot"], default="marker")
+    d.add_argument("--poses", help="RAPID poses file (required for --strategy robot)")
     d.add_argument("--step-viz", action="store_true", help="Pop a window after each scan is added")
     d.add_argument("--skip", help="Comma/space-separated scan numbers to exclude (1-based)")
     _add_icp_args(d)
