@@ -22,6 +22,7 @@ from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
 from lib.merge_marker import merge_marker
 from lib.merge_robot import merge_robot
+from lib.report import generate_report
 from lib.plane import (
     adjust_rotation_interactive,
     pick_plane_interactive,
@@ -425,12 +426,16 @@ def cmd_compare(args: argparse.Namespace) -> None:
     from collections import defaultdict
 
     variants: list[tuple[CalibConfig, str]] = []
-    if args.config_marker:
+    if args.config_marker and Path(args.config_marker).is_file():
         variants.append((load_config(args.config_marker), "marker"))
-    if args.config_robot:
+    elif args.config_marker:
+        print(f"[compare] skipping marker: {args.config_marker} not found")
+    if args.config_robot and Path(args.config_robot).is_file():
         variants.append((load_config(args.config_robot), "robot"))
+    elif args.config_robot:
+        print(f"[compare] skipping robot: {args.config_robot} not found")
     if not variants:
-        raise SystemExit("must provide --config-marker and/or --config-robot")
+        raise SystemExit("must provide at least one valid --config-marker or --config-robot")
     if any(label == "robot" for _, label in variants) and not args.poses:
         raise SystemExit("--poses path/to/pozicije.txt is required when --config-robot is used")
 
@@ -522,6 +527,18 @@ def cmd_compare(args: argparse.Namespace) -> None:
             f"{spread:>8.4f} {rel:>6.3f}% | "
             f"{fit_s} {rmse_s}"
         )
+
+
+# ----------------------------------------------------------------------- report
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    """Generate a PDF report from a compare CSV."""
+    generate_report(
+        csv_path=args.csv,
+        out_pdf=args.out,
+        title=args.title,
+    )
 
 
 # ----------------------------------------------------------------------- inspect
@@ -636,8 +653,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Batch-measure multiple runs (optionally both strategies × both ICP settings) and write CSV",
     )
     c.add_argument("--runs", nargs="+", required=True, help="Run folders")
-    c.add_argument("--config-marker", help="YAML config calibrated on marker scans")
-    c.add_argument("--config-robot", help="YAML config calibrated on robot-kinematics scans")
+    c.add_argument("--config-marker", "--cm", dest="config_marker",
+                   default="configs/mould1.yaml",
+                   help="YAML config calibrated on marker scans (default: configs/mould1.yaml)")
+    c.add_argument("--config-robot", "--cr", dest="config_robot",
+                   help="YAML config calibrated on robot-kinematics scans")
     c.add_argument("--poses", help="RAPID poses file (required if --config-robot given)")
     c.add_argument(
         "--icp", choices=["both", "on", "off"], default="both",
@@ -645,6 +665,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--out", default="results/compare.csv", help="CSV output path")
     c.set_defaults(func=cmd_compare)
+
+    # report — PDF from a compare CSV
+    rep = sub.add_parser(
+        "report",
+        help="Render a PDF report (tables + bar chart) from a compare CSV",
+    )
+    rep.add_argument("--csv", default="results/compare.csv", help="Input compare CSV (default: results/compare.csv)")
+    rep.add_argument("--out", default="results/report.pdf", help="Output PDF path")
+    rep.add_argument("--title", help="Report title (default: derived from CSV filename)")
+    rep.set_defaults(func=cmd_report)
 
     # diagnose — cross-run scan-by-scan comparison
     g = sub.add_parser(
