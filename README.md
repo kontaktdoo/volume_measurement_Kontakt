@@ -91,9 +91,32 @@ Fails soft with a diagnostic block if the merged cloud doesn't land in the
 saved crop region (usually means the target run's scans are in a different
 coordinate frame).
 
-### `compare` — TODO (M3)
-Will loop over multiple runs, collect volumes + ICP stats, write CSV with
-mean/std/spread across runs.
+### `compare`
+Batch-measure multiple runs under any combination of
+marker/robot strategy × ICP on/off. Writes a row per measurement to CSV
+and prints a grouped summary table with mean/std/min/max/spread.
+
+```
+uv run python volumen.py compare \
+    --runs ../20260414_sve/run1 ../20260414_sve/run3 ../20260414_sve/run4 \
+    --config-marker configs/mould1_marker.yaml \
+    --config-robot  configs/mould1_robot.yaml \
+    --poses         ../20260414_sve/pozicije.txt \
+    --icp both \
+    --out results/all_variants.csv
+```
+
+Flags:
+- `--runs` — one or more run folders.
+- `--config-marker` — YAML calibrated with `--strategy marker`.
+- `--config-robot` — YAML calibrated with `--strategy robot`. If given,
+  `--poses` is also required.
+- `--poses` — RAPID `pozicije.txt` (parsed for `aascan*` robot targets).
+- `--icp {both|on|off}` — run ICP on, off, or both (default).
+
+The CSV columns are:
+`run, strategy, icp, volume_mL, volume_m3, merged_pts, cluster_pts,
+icp_mean_fitness, icp_mean_rmse, status`.
 
 ### `inspect`
 Diagnostic merge with rainbow-colored scans. Pops a system image-viewer
@@ -180,6 +203,16 @@ the measured volume. Run2 is an outlier at the scanner level — its scans are
 offset by ~50 cm in z and don't overlap with each other (ICP fitness ~0.01
 vs ~0.5 for the good runs).
 
+ICP on/off comparison (marker strategy, run1/3/4, via `compare`):
+
+| Mode | N | mean (mL) | spread (mL) | rel. spread |
+|---|---|---|---|---|
+| icp=on  | 3 | 202.0492 | 0.2371 | 0.117 % |
+| icp=off | 3 | 203.8872 | 1.1014 | 0.540 % |
+
+ICP **improves repeatability 4.5×** and shifts the mean by ~0.9 %, so it's
+doing real refinement work on top of the marker-plate's alignment.
+
 ## Known issues / pitfalls
 
 - **Open3D `mesh.is_watertight()` and `mesh.get_volume()` are O(N²) on 0.19.**
@@ -229,9 +262,8 @@ volumen/
 
 - **M1 — end-to-end single run** ✅  (`setup`)
 - **M2 — non-interactive replay** ✅  (`measure`)
-- **M3 — batch compare + CSV + stats** — pending
-- **M4 — robot-kinematics strategy** (use `cam_sc*.ply` + robot poses as an
-  independent cross-check) — pending
+- **M3 — batch compare + CSV + stats** ✅  (`compare`)
+- **M4 — robot-kinematics strategy** ✅  (`--strategy robot` + `--poses`)
 - **M5 — diagnostics** (pose-graph merge option, loop-closure residual,
   per-scan marker-vs-kinematics discrepancy) — optional
 
