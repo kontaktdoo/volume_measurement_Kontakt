@@ -1,0 +1,94 @@
+"""YAML config save/load for calibration results."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+
+def _to_native(x):
+    """Recursively convert numpy scalars/arrays to native Python types so
+    yaml.safe_dump doesn't choke on np.float64 etc."""
+    if isinstance(x, np.ndarray):
+        return x.tolist()
+    if isinstance(x, (list, tuple)):
+        return [_to_native(v) for v in x]
+    if isinstance(x, dict):
+        return {k: _to_native(v) for k, v in x.items()}
+    if hasattr(x, "item") and not isinstance(x, (str, bytes)):
+        try:
+            return x.item()
+        except (ValueError, AttributeError):
+            return x
+    return x
+
+
+@dataclass
+class IcpParams:
+    voxel_size: float = 0.001
+    threshold: float = 0.0005
+    max_iteration: int = 200
+    enabled: bool = True
+
+
+@dataclass
+class DbscanParams:
+    eps: float = 0.003
+    min_points: int = 10
+
+
+@dataclass
+class CalibConfig:
+    strategy: str = "marker"
+    # 3D points (in the un-transformed merged-cloud frame) picked by the user
+    # on the top plane during setup. Saved so a later run can offer to reuse
+    # them instead of re-picking.
+    plane_points: list[list[float]] = field(default_factory=list)
+    plane_transform: list[list[float]] = field(default_factory=lambda: np.eye(4).tolist())
+    crop_min: list[float] = field(default_factory=lambda: [-1.0, -1.0, -1.0])
+    crop_max: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0])
+    skip_scans: list[int] = field(default_factory=list)
+    icp: IcpParams = field(default_factory=IcpParams)
+    dbscan: DbscanParams = field(default_factory=DbscanParams)
+
+    @property
+    def plane_T(self) -> np.ndarray:
+        return np.asarray(self.plane_transform, dtype=float)
+
+    @property
+    def crop_bounds(self) -> np.ndarray:
+        return np.array([self.crop_min, self.crop_max], dtype=float)
+
+
+def save_config(path: str | Path, cfg: CalibConfig) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    d = _to_native({
+        "strategy": cfg.strategy,
+        "plane_points": cfg.plane_points,
+        "plane_transform": cfg.plane_transform,
+        "crop_min": list(cfg.crop_min),
+        "crop_max": list(cfg.crop_max),
+        "skip_scans": list(cfg.skip_scans),
+        "icp": asdict(cfg.icp),
+        "dbscan": asdict(cfg.dbscan),
+    })
+    with open(p, "w") as f:
+        yaml.safe_dump(d, f, sort_keys=False, default_flow_style=False)
+
+
+def load_config(path: str | Path) -> CalibConfig:
+    with open(path) as f:
+        d = yaml.safe_load(f)
+    return CalibConfig(
+        strategy=d.get("strategy", "marker"),
+        plane_points=[list(p) for p in d.get("plane_points", [])],
+        plane_transform=d["plane_transform"],
+        crop_min=d["crop_min"],
+        crop_max=d["crop_max"],
+        skip_scans=list(d.get("skip_scans", [])),
+        icp=IcpParams(**d.get("icp", {})),
+        dbscan=DbscanParams(**d.get("dbscan", {})),
+    )

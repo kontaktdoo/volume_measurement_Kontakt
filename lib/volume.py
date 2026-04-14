@@ -1,0 +1,288 @@
+"""DBSCAN largest-cluster keep + Delaunay 2D slice-sum volume.
+
+Volume algorithm lifted from volume-calc3.py. Given a point cloud whose top
+plane is at z=0 (achieved by the plane alignment step), the cavity points lie
+at z<0. We project to XY, triangulate with Delaunay, and sum the signed
+prism-volume (|z1+z2+z3| * triangle_area / 3) over all simplices.
+
+DBSCAN is run on a downsampled preview (DBSCAN_PREVIEW_VOXEL) for speed AND
+for consistency with tune_gui.tune_dbscan, which runs DBSCAN on the same
+downsampled density. If we ran DBSCAN at a different density the cluster
+assignments would shift, and what the user saw as a rejected "yellow"
+cluster during tuning could silently merge into the green "largest" one.
+"""
+from __future__ import annotations
+
+import numpy as np
+import open3d as o3d
+from scipy.spatial import Delaunay, cKDTree
+
+
+# Voxel size used for DBSCAN clustering. MUST match tune_gui.DBSCAN_PREVIEW_VOXEL
+# so the tune preview and the final clustering decide membership identically.
+DBSCAN_PREVIEW_VOXEL = 0.002  # 2 mm
+
+
+def cluster_largest(
+    pcd: o3d.geometry.PointCloud,
+    eps: float = 0.003,
+    min_points: int = 10,
+    preview_voxel: float = DBSCAN_PREVIEW_VOXEL,
+) -> o3d.geometry.PointCloud:
+    """Downsample → DBSCAN → find largest cluster → lift back to full resolution.
+
+    The lift: a full-res point is kept iff there's a largest-cluster preview
+    point within (preview_voxel * 1.5). This matches the visual grouping the
+    user saw while tuning.
+    """
+    if len(pcd.points) == 0:
+        return pcd
+    preview = pcd.voxel_down_sample(preview_voxel)
+    labels = np.asarray(
+        preview.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False)
+    )
+    if labels.size == 0 or labels.max() < 0:
+        return pcd
+    valid = labels[labels >= 0]
+    if valid.size == 0:
+        return pcd
+    unique, counts = np.unique(valid, return_counts=True)
+    biggest = int(unique[int(np.argmax(counts))])
+    largest_preview_pts = np.asarray(preview.points)[labels == biggest]
+    if len(largest_preview_pts) == 0:
+        return pcd
+    tree = cKDTree(largest_preview_pts)
+    full_pts = np.asarray(pcd.points)
+    dists, _ = tree.query(full_pts, k=1)
+    keep = np.where(dists < preview_voxel * 1.5)[0]
+    return pcd.select_by_index(keep.tolist())
+
+
+def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    x3, y3, z3 = p3
+    # 2*triangle_area (signed) in xy × mean_z; take absolute per triangle so
+    # concavities and convexities both contribute positively. This is the
+    # signed-prism integral used by volume-calc3.py:197.
+    cross2 = x1 * y2 - x2 * y1 + x2 * y3 - x3 * y2 + x3 * y1 - x1 * y3
+    return abs((z1 + z2 + z3) * cross2 / 6.0)
+
+
+def volume_delaunay(pcd: o3d.geometry.PointCloud) -> dict:
+    pts = np.asarray(pcd.points)
+    if pts.shape[0] < 3:
+        raise ValueError(f"Need ≥3 points; got {pts.shape[0]}")
+    xy = pts[:, :2]
+    tri = Delaunay(xy)
+    vol_m3 = 0.0
+    for simplex in tri.simplices:
+        vol_m3 += _triangle_volume(pts[simplex[0]], pts[simplex[1]], pts[simplex[2]])
+    return {
+        "m3": vol_m3,
+        "L": vol_m3 * 1_000.0,
+        "mL": vol_m3 * 1_000_000.0,
+        "uL": vol_m3 * 1_000_000_000.0,
+        "n_triangles": int(len(tri.simplices)),
+        "n_points": int(pts.shape[0]),
+    }
+
+
+def print_volume(v: dict) -> None:
+    print("  Volume:")
+    print(f"    {v['m3']:.9f} m^3")
+    print(f"    {v['L']:.6f} L")
+    print(f"    {v['mL']:.4f} mL")
+    print(f"    {v['uL']:.2f} uL")
+    print(f"    (from {v['n_points']} points, {v['n_triangles']} triangles)")
+
+
+def build_closed_volume_mesh(
+    pcd: o3d.geometry.PointCloud,
+    plane_z: float = 0.0,
+    snap_tol: float = 0.001,
+) -> o3d.geometry.TriangleMesh:
+    """Build a watertight mesh of the region whose volume we computed:
+        - bottom surface: Delaunay 2D triangulation of the cavity points
+        - top cap: same triangulation lifted to z = plane_z
+        - side walls: quads along the boundary edges connecting the two layers
+
+    Any bottom point within ``snap_tol`` of ``plane_z`` is clamped to
+    ``plane_z`` so we have a clean "on the plane" boundary. Without this,
+    scan noise leaves some boundary points just above the plane and some
+    just below, producing an inconsistent top-cap and a non-watertight mesh.
+
+    Winding is chosen so that outward face normals point *away* from the
+    enclosed volume (cavity is below z=plane_z, so bottom normals point -z,
+    top normals +z, side-wall normals point radially outward). The resulting
+    mesh is watertight and ``mesh.get_volume()`` agrees with
+    ``volume_delaunay(pcd)`` to within rounding.
+    """
+    pts = np.asarray(pcd.points, dtype=np.float64).copy()
+    n = len(pts)
+    if n < 3:
+        return o3d.geometry.TriangleMesh()
+
+    # Snap any bottom points within snap_tol of the plane to exactly plane_z,
+    # and clamp any points above the plane back down to plane_z.
+    near_plane = pts[:, 2] >= (plane_z - snap_tol)
+    pts[near_plane, 2] = plane_z
+
+    xy = pts[:, :2]
+    tri = Delaunay(xy)
+    simplices_all = tri.simplices.astype(np.int64)  # scipy: CCW viewed from +z
+
+    # A bottom point that already sits on the top plane (post-snap) is its own
+    # top-cap vertex. Only create a fresh top vertex for points strictly below.
+    EPS = 1e-9
+    on_plane = pts[:, 2] >= plane_z - EPS
+    needs_top = ~on_plane
+    n_top = int(needs_top.sum())
+    top_idx = np.full(n, -1, dtype=np.int64)
+    top_idx[needs_top] = np.arange(n_top) + n
+
+    top_only_pts = np.column_stack([xy[needs_top], np.full(n_top, plane_z)])
+    all_verts = np.vstack([pts, top_only_pts])
+
+    # Vectorized "top_of": for each index, return its top-cap counterpart,
+    # or itself if it's on-plane.
+    def vec_top(idx: np.ndarray) -> np.ndarray:
+        t = top_idx[idx]
+        return np.where(t == -1, idx, t)
+
+    # Drop simplices whose three vertices are ALL on the plane — their bottom
+    # and top copies would overlap at z=plane_z with opposite winding.
+    simp_on = on_plane[simplices_all]  # (N, 3) bool
+    valid_mask = ~simp_on.all(axis=1)
+    simplices = simplices_all[valid_mask]
+
+    # Bottom surface (reversed winding so outward normal = -z)
+    bottom_tris = simplices[:, [0, 2, 1]].astype(np.int32)
+
+    # Top cap (keep CCW winding so outward normal = +z), remapped through vec_top
+    top_tris = np.column_stack([
+        vec_top(simplices[:, 0]),
+        vec_top(simplices[:, 1]),
+        vec_top(simplices[:, 2]),
+    ]).astype(np.int32)
+
+    # Boundary edges: directed edges that don't have a reverse partner in the
+    # same triangulation. Vectorized via 64-bit integer hashing of (a, b).
+    all_edges = np.vstack([
+        simplices[:, [0, 1]],
+        simplices[:, [1, 2]],
+        simplices[:, [2, 0]],
+    ]).astype(np.int64)  # (3N, 2)
+
+    # Hash keys: use undirected sorted (min, max) pair, count occurrences.
+    stride = int(n + n_top + 1)
+    lo = np.minimum(all_edges[:, 0], all_edges[:, 1])
+    hi = np.maximum(all_edges[:, 0], all_edges[:, 1])
+    undir_key = lo * stride + hi
+    unique_keys, counts = np.unique(undir_key, return_counts=True)
+    boundary_key_set = unique_keys[counts == 1]
+    is_boundary = np.isin(undir_key, boundary_key_set)
+    boundary_dir = all_edges[is_boundary]  # directed, shape (K, 2)
+
+    # Side-wall triangles, vectorized. Skip edges whose both endpoints are
+    # already on the top plane (no wall needed).
+    a = boundary_dir[:, 0]
+    b = boundary_dir[:, 1]
+    at = vec_top(a)
+    bt = vec_top(b)
+    keep_wall = ~((at == a) & (bt == b))
+    a, b, at, bt = a[keep_wall], b[keep_wall], at[keep_wall], bt[keep_wall]
+
+    side_tris = np.vstack([
+        np.column_stack([at, b, bt]),   # (a_top, b_bot, b_top)
+        np.column_stack([at, a, b]),    # (a_top, a_bot, b_bot)
+    ]).astype(np.int32) if len(a) else np.zeros((0, 3), dtype=np.int32)
+
+    all_tris = np.vstack([bottom_tris, top_tris, side_tris])
+
+    mesh = o3d.geometry.TriangleMesh()
+    mesh.vertices = o3d.utility.Vector3dVector(all_verts)
+    mesh.triangles = o3d.utility.Vector3iVector(all_tris)
+
+    # Cleanup: collapse vertices that ended up at (almost) the same position
+    # (e.g. near the plane boundary where bottom and top copies coincide),
+    # then drop degenerate / duplicate / unreferenced triangles.
+    try:
+        mesh.merge_close_vertices(1e-6)
+    except AttributeError:
+        # Older Open3D may not have merge_close_vertices — fall back.
+        pass
+    mesh.remove_duplicated_vertices()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_degenerate_triangles()
+    mesh.remove_unreferenced_vertices()
+
+    mesh.compute_vertex_normals()
+    mesh.compute_triangle_normals()
+    return mesh
+
+
+def _is_watertight_fast(mesh: o3d.geometry.TriangleMesh) -> bool:
+    """Open3D's built-in is_watertight() scales O(N^2) and takes minutes at
+    100k vertices. This vectorized check runs in <100ms: we simply count how
+    many triangles share each undirected edge; a watertight mesh has every
+    edge shared by exactly 2 triangles (no boundary = 1, no non-manifold >= 3).
+    """
+    tris = np.asarray(mesh.triangles, dtype=np.int64)
+    if len(tris) == 0:
+        return False
+    n_verts = max(int(tris.max()) + 1, 1)
+    stride = n_verts + 1
+    edges = np.vstack([
+        tris[:, [0, 1]],
+        tris[:, [1, 2]],
+        tris[:, [2, 0]],
+    ])
+    lo = np.minimum(edges[:, 0], edges[:, 1])
+    hi = np.maximum(edges[:, 0], edges[:, 1])
+    key = lo * stride + hi
+    _, counts = np.unique(key, return_counts=True)
+    return bool((counts == 2).all())
+
+
+def _mesh_volume_fast(mesh: o3d.geometry.TriangleMesh) -> float:
+    """Volume via the divergence theorem: sum signed tetrahedra from origin.
+    Same value Open3D's get_volume() produces, but vectorized (<100ms for
+    200k triangles). Only meaningful if the mesh is watertight and oriented.
+    """
+    v = np.asarray(mesh.vertices)
+    t = np.asarray(mesh.triangles)
+    if len(t) == 0 or len(v) == 0:
+        return 0.0
+    v0 = v[t[:, 0]]
+    v1 = v[t[:, 1]]
+    v2 = v[t[:, 2]]
+    signed = np.einsum("ij,ij->i", v0, np.cross(v1, v2)) / 6.0
+    return abs(float(signed.sum()))
+
+
+def verify_closed_mesh(
+    mesh: o3d.geometry.TriangleMesh,
+    expected_volume_m3: float,
+) -> dict:
+    """Sanity-check the closed mesh: watertight? volume-agrees-with-Delaunay?
+
+    Uses fast vectorized checks (see `_is_watertight_fast`, `_mesh_volume_fast`)
+    rather than Open3D's built-ins because those scale O(N^2) on 0.19.
+    """
+    info = {
+        "watertight": _is_watertight_fast(mesh),
+        "n_verts": len(mesh.vertices),
+        "n_tris": len(mesh.triangles),
+    }
+    if info["watertight"]:
+        mesh_vol = _mesh_volume_fast(mesh)
+    else:
+        mesh_vol = float("nan")
+    info["mesh_volume_m3"] = mesh_vol
+    info["delaunay_volume_m3"] = float(expected_volume_m3)
+    if np.isfinite(mesh_vol) and expected_volume_m3 > 0:
+        info["rel_diff"] = abs(mesh_vol - expected_volume_m3) / expected_volume_m3
+    else:
+        info["rel_diff"] = float("nan")
+    return info
