@@ -1,0 +1,5 @@
+run,volume_m3,volume_L,volume_mL,volume_uL,icp_mean_fitness,icp_mean_rmse_m,n_merged_pts,n_cluster_pts,status,notes
+run1,0.000201943,0.201943,201.9434,201943.43,0.4863,0.00031,794670,101651,ok,setup run
+run2,,,,,0.0056,0.00033,886962,0,failed,scans not in common marker frame; whole cloud offset ~50cm in z; excluded
+run3,0.000202023,0.202023,202.0235,202023.46,0.4680,0.00031,797416,101996,ok,
+run4,0.000202181,0.202181,202.1806,202180.56,0.4780,0.00032,799156,102128,ok,
