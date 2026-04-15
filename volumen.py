@@ -104,15 +104,30 @@ def _load_prior_config(path: str) -> CalibConfig | None:
         return None
 
 
+def _resolve_seed_config(args: argparse.Namespace) -> tuple[CalibConfig | None, str | None]:
+    """Pick the config to pre-load into setup.
+
+    Precedence: --from > existing --out > none. Returns (cfg_or_None, path_used).
+    """
+    seed_from = getattr(args, "from_", None)
+    if seed_from:
+        cfg = _load_prior_config(seed_from)
+        if cfg is None:
+            raise SystemExit(f"--from {seed_from!r} not found or unreadable")
+        print(f"[setup] seeding from {seed_from} (will save to {args.out})")
+        return cfg, seed_from
+    return _load_prior_config(args.out), args.out
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
     """Interactive one-time configuration. Produces a YAML usable by `measure`.
 
-    If the output YAML already exists, offer to reuse saved plane points and
-    seed the tune GUI with the saved tilt+crop so the user only has to confirm
-    or adjust — no need to re-pick from scratch.
+    If --from is given (or the --out YAML already exists), the tilt/crop GUI,
+    DBSCAN params, and plane points are pre-loaded so you only confirm or
+    adjust.
     """
     skip = _parse_skip(args.skip)
-    prior = _load_prior_config(args.out)
+    prior, prior_path = _resolve_seed_config(args)
 
     cfg = CalibConfig(
         strategy=args.strategy,
@@ -129,9 +144,11 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print("\n" + "=" * 72)
     print(f"  SETUP  strategy={cfg.strategy}  icp={cfg.icp.enabled}  skip={cfg.skip_scans or 'none'}")
     if prior is not None:
-        print(f"  existing config loaded from {args.out}")
+        print(f"  seed config loaded from {prior_path}")
         print(f"    plane_points : {len(prior.plane_points)}")
         print(f"    crop_min/max : {prior.crop_min} .. {prior.crop_max}")
+        if prior_path != args.out:
+            print(f"  (will save to {args.out})")
     print("=" * 72)
 
     # 1. merge
@@ -724,6 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--strategy", choices=["marker", "robot"], default="marker")
     s.add_argument("--poses", help="RAPID poses file (pozicije.txt) — required for --strategy robot")
     s.add_argument("--out", default="configs/calib.yaml", help="YAML config output path")
+    s.add_argument("--from", dest="from_", metavar="CONFIG",
+                   help="Seed plane_points + tilt + crop + DBSCAN params from this existing config, "
+                        "independent of --out. Lets you reuse one mould's calibration as a starting "
+                        "point for a new run/skip variant.")
     s.add_argument("--skip", help="Comma/space-separated scan numbers to exclude (1-based)")
     s.add_argument("--dbscan-eps", type=float, default=0.003, help="DBSCAN eps (m)")
     s.add_argument("--dbscan-min-points", type=int, default=10, help="DBSCAN min points")
