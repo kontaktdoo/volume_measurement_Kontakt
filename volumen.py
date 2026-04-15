@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 
+from lib.cache import cache_path, load_cached_result, save_cached_result
 from lib.config import CalibConfig, DbscanParams, IcpParams, load_config, save_config
 from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
@@ -295,6 +296,24 @@ def cmd_measure(args: argparse.Namespace) -> None:
     print(f"           strategy={cfg.strategy}  icp={cfg.icp.enabled}  skip={cfg.skip_scans or 'none'}")
     print("=" * 72)
 
+    # Cache check. Same run folder + same effective config → previously
+    # computed result is reused instead of re-running merge + ICP + volume.
+    if not args.recompute:
+        cached = load_cached_result(args.run, cfg)
+        if cached:
+            print(f"\n[cache hit] {cache_path(args.run, cfg)}")
+            print(f"  (measured {cached.get('timestamp', '?')})")
+            print_volume({
+                "m3": cached.get("volume_m3", float("nan")),
+                "L": cached.get("volume_m3", float("nan")) * 1_000.0,
+                "mL": cached.get("volume_mL", float("nan")),
+                "uL": cached.get("volume_mL", float("nan")) * 1_000.0,
+                "n_points": cached.get("cluster_pts", 0),
+                "n_triangles": cached.get("n_triangles", 0),
+            })
+            print("\n(use --recompute to force a fresh measurement)")
+            return
+
     result = _run_merge(cfg, args.run, poses_file=args.poses)
     merged = result.cloud
 
@@ -346,6 +365,23 @@ def cmd_measure(args: argparse.Namespace) -> None:
     v = volume_delaunay(largest)
     print_volume(v)
 
+    # Save to cache for future runs.
+    saved_to = save_cached_result(
+        args.run, cfg,
+        {
+            "volume_mL": v["mL"],
+            "volume_m3": v["m3"],
+            "merged_pts": len(merged.points),
+            "cluster_pts": len(largest.points),
+            "n_triangles": v.get("n_triangles", 0),
+            "icp_mean_fitness": result.mean_fitness,
+            "icp_mean_rmse": result.mean_rmse,
+            "status": "ok",
+        },
+        config_path=args.config,
+    )
+    print(f"\n[cache] saved result → {saved_to}")
+
     if args.show:
         closed_mesh = build_closed_volume_mesh(largest, plane_z=0.0)
         closed_mesh.paint_uniform_color([0.25, 0.55, 0.95])
@@ -358,10 +394,33 @@ def cmd_measure(args: argparse.Namespace) -> None:
 # ----------------------------------------------------------------------- compare
 
 
-def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict:
+def _measure_one(
+    cfg: CalibConfig,
+    run_dir: str,
+    poses_file: str | None,
+    config_path: str | None = None,
+    recompute: bool = False,
+) -> dict:
     """Run the full pipeline on one run and return a row of results.
 
-    Mirrors `cmd_measure` but returns data instead of printing/showing."""
+    Uses per-run cache (``{run_dir}/.volumen_cache/``) when available unless
+    ``recompute`` is True. On miss, computes and saves. The returned dict
+    includes ``"_cache"`` set to ``"hit"`` or ``"miss"``.
+    """
+    if not recompute:
+        cached = load_cached_result(run_dir, cfg)
+        if cached is not None:
+            return {
+                "volume_mL": cached.get("volume_mL", float("nan")),
+                "volume_m3": cached.get("volume_m3", float("nan")),
+                "merged_pts": int(cached.get("merged_pts", 0) or 0),
+                "cluster_pts": int(cached.get("cluster_pts", 0) or 0),
+                "icp_mean_fitness": cached.get("icp_mean_fitness", float("nan")),
+                "icp_mean_rmse": cached.get("icp_mean_rmse", float("nan")),
+                "status": cached.get("status", "ok"),
+                "_cache": "hit",
+            }
+
     try:
         result = _run_merge(cfg, run_dir, poses_file=poses_file)
     except Exception as e:
@@ -373,6 +432,7 @@ def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict
             "icp_mean_fitness": float("nan"),
             "icp_mean_rmse": float("nan"),
             "status": f"merge failed: {e}",
+            "_cache": "miss",
         }
 
     merged = result.cloud
@@ -380,7 +440,7 @@ def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict
     aabb = o3d.geometry.AxisAlignedBoundingBox(cfg.crop_min, cfg.crop_max)
     cropped = aligned.crop(aabb)
     if len(cropped.points) < 10:
-        return {
+        row = {
             "volume_mL": float("nan"),
             "volume_m3": float("nan"),
             "merged_pts": len(merged.points),
@@ -389,11 +449,14 @@ def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict
             "icp_mean_rmse": result.mean_rmse,
             "status": "empty after crop",
         }
+        save_cached_result(run_dir, cfg, row, config_path=config_path)
+        return {**row, "_cache": "miss"}
+
     largest = cluster_largest(
         cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points
     )
     if len(largest.points) < 10:
-        return {
+        row = {
             "volume_mL": float("nan"),
             "volume_m3": float("nan"),
             "merged_pts": len(merged.points),
@@ -402,8 +465,11 @@ def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict
             "icp_mean_rmse": result.mean_rmse,
             "status": "no cluster",
         }
+        save_cached_result(run_dir, cfg, row, config_path=config_path)
+        return {**row, "_cache": "miss"}
+
     v = volume_delaunay(largest)
-    return {
+    row = {
         "volume_mL": v["mL"],
         "volume_m3": v["m3"],
         "merged_pts": len(merged.points),
@@ -412,6 +478,8 @@ def _measure_one(cfg: CalibConfig, run_dir: str, poses_file: str | None) -> dict
         "icp_mean_rmse": result.mean_rmse,
         "status": "ok",
     }
+    save_cached_result(run_dir, cfg, row, config_path=config_path)
+    return {**row, "_cache": "miss"}
 
 
 def _with_icp(cfg: CalibConfig, enabled: bool) -> CalibConfig:
@@ -425,13 +493,13 @@ def cmd_compare(args: argparse.Namespace) -> None:
     import csv
     from collections import defaultdict
 
-    variants: list[tuple[CalibConfig, str]] = []
+    variants: list[tuple[CalibConfig, str, str]] = []  # (cfg, label, cfg_path)
     if args.config_marker and Path(args.config_marker).is_file():
-        variants.append((load_config(args.config_marker), "marker"))
+        variants.append((load_config(args.config_marker), "marker", args.config_marker))
     elif args.config_marker:
         print(f"[compare] skipping marker: {args.config_marker} not found")
     if args.config_robot and Path(args.config_robot).is_file():
-        variants.append((load_config(args.config_robot), "robot"))
+        variants.append((load_config(args.config_robot), "robot", args.config_robot))
     elif args.config_robot:
         print(f"[compare] skipping robot: {args.config_robot} not found")
     if not variants:
@@ -448,10 +516,11 @@ def cmd_compare(args: argparse.Namespace) -> None:
     print(f"  COMPARE — {len(args.runs)} runs × {len(variants)} strateg{'y' if len(variants)==1 else 'ies'} × {len(icp_modes)} icp setting(s) = {total} measurements")
     print("=" * 72)
 
-    for cfg_base, label in variants:
+    n_hits = 0
+    n_misses = 0
+    for cfg_base, label, cfg_path in variants:
         for icp_mode in icp_modes:
             cfg = _with_icp(cfg_base, icp_mode == "on")
-            # Tell the user the strategy's own stored strategy matches the label
             if cfg.strategy != label:
                 print(
                     f"[warn] {label} config has strategy={cfg.strategy!r}; "
@@ -461,16 +530,31 @@ def cmd_compare(args: argparse.Namespace) -> None:
                 n += 1
                 run_name = Path(run).name
                 print(f"\n[{n}/{total}]  {run_name}  strategy={label}  icp={icp_mode}")
-                r = _measure_one(cfg, run, args.poses)
+                r = _measure_one(
+                    cfg, run, args.poses,
+                    config_path=cfg_path,
+                    recompute=args.recompute,
+                )
+                cache_tag = r.pop("_cache", "miss")
+                if cache_tag == "hit":
+                    n_hits += 1
+                else:
+                    n_misses += 1
                 r.update(run=run_name, strategy=label, icp=icp_mode)
                 rows.append(r)
                 vol = r["volume_mL"]
                 vol_str = f"{vol:.4f} mL" if np.isfinite(vol) else "  —     "
+                fit = r["icp_mean_fitness"]
+                rmse = r["icp_mean_rmse"]
+                fit_s = f"{fit:.3f}" if np.isfinite(fit) else " —  "
+                rmse_s = f"{rmse:.5f}" if np.isfinite(rmse) else "   —   "
+                cache_s = "(cache hit)" if cache_tag == "hit" else ""
                 print(
                     f"  → {vol_str}   "
-                    f"fitness={r['icp_mean_fitness']:.3f}  rmse={r['icp_mean_rmse']:.5f}  "
-                    f"status={r['status']}"
+                    f"fitness={fit_s}  rmse={rmse_s}  "
+                    f"status={r['status']}  {cache_s}"
                 )
+    print(f"\n[cache] {n_hits} hit / {n_misses} miss")
 
     # CSV
     out_path = Path(args.out)
@@ -645,6 +729,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--config", required=True, help="YAML config from `setup`")
     m.add_argument("--poses", help="RAPID poses file (required for robot strategy)")
     m.add_argument("--show", action="store_true", help="Pop a final window with the measured cavity")
+    m.add_argument("--recompute", action="store_true",
+                   help="Ignore cached result in {run_dir}/.volumen_cache/ and re-measure")
     m.set_defaults(func=cmd_measure)
 
     # compare — batch over multiple runs × strategy × icp on/off
@@ -664,6 +750,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Test ICP on, off, or both (default)",
     )
     c.add_argument("--out", default="results/compare.csv", help="CSV output path")
+    c.add_argument("--recompute", action="store_true",
+                   help="Ignore per-run cache in {run_dir}/.volumen_cache/ and re-measure everything")
     c.set_defaults(func=cmd_compare)
 
     # report — PDF from a compare CSV
