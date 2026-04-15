@@ -38,8 +38,10 @@ from .volume import DBSCAN_PREVIEW_VOXEL as _VOLUME_DBSCAN_VOXEL  # noqa: E402
 # Step sizes for - / + (small) and -- / ++ (large) buttons, per parameter kind.
 TILT_STEP_SMALL = 0.1      # deg
 TILT_STEP_BIG   = 1.0      # deg
-CROP_STEP_SMALL = 0.001    # m  (1 mm)
-CROP_STEP_BIG   = 0.005    # m  (5 mm)
+# Crop steps sized to match the scanner's native ~0.17 mm point-to-point
+# spacing, so the fine nudge buttons move below one voxel at a time.
+CROP_STEP_SMALL = 0.0001   # m  (0.1 mm  — finer than scanner p2p)
+CROP_STEP_BIG   = 0.001    # m  (1   mm)
 
 
 def _tilt_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
