@@ -320,6 +320,106 @@ def _page_bar_chart(pdf: PdfPages, rows: list[Row]) -> None:
     plt.close(fig)
 
 
+def _page_diff_matrix(pdf: PdfPages, rows: list[Row]) -> None:
+    """Per-strategy pairwise |Δ volume| matrix as a heatmap with values."""
+    from collections import defaultdict
+    from .matrix import build_matrices
+
+    # Group by (strategy, icp); render one matrix page per group with ≥2 ok rows.
+    groups: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    for r in rows:
+        if r.status == "ok" and np.isfinite(r.volume_mL):
+            groups[(r.strategy, r.icp)].append(r)
+
+    for (strategy, icp), grp in sorted(groups.items()):
+        if len(grp) < 2:
+            continue
+
+        def sort_key(r: Row) -> tuple[int, str]:
+            stem = r.run.lstrip("run")
+            try:
+                return (int(stem), r.run)
+            except ValueError:
+                return (10**9, r.run)
+
+        grp.sort(key=sort_key)
+        names = [r.run for r in grp]
+        vols = np.array([r.volume_mL for r in grp])
+        mats = build_matrices(vols)
+
+        fig = plt.figure(figsize=(11.7, 8.3))
+        fig.suptitle(
+            f"Pairwise |Δ volume| matrix — {_variant_label(strategy, icp)}",
+            fontsize=14, fontweight="bold", y=0.96,
+        )
+
+        ax = fig.add_axes([0.16, 0.22, 0.54, 0.66])
+        cmap = plt.get_cmap("Reds")
+        im = ax.imshow(mats["absolute"], cmap=cmap, aspect="equal")
+        ax.set_xticks(range(len(names)))
+        ax.set_yticks(range(len(names)))
+        ax.set_xticklabels(names, rotation=45, ha="right")
+        ax.set_yticklabels(names)
+        # Annotate each cell with its absolute diff (mL) + relative % underneath
+        vmax = float(mats["absolute"].max()) or 1.0
+        for i in range(len(names)):
+            for j in range(len(names)):
+                v = mats["absolute"][i, j]
+                rel = mats["relative"][i, j]
+                text_color = "white" if v / vmax > 0.55 else "#111"
+                ax.text(
+                    j, i,
+                    f"{v:.3f}\n{rel:.2f}%",
+                    ha="center", va="center",
+                    fontsize=8, color=text_color,
+                )
+        cbar = fig.colorbar(im, ax=ax, shrink=0.75, label="|Δ volume| (mL)")
+
+        # Side panel: volumes + stats
+        stats_ax = fig.add_axes([0.74, 0.22, 0.22, 0.66])
+        stats_ax.axis("off")
+        stats_ax.text(0, 1.0, "Volumes", fontsize=11, fontweight="bold", va="top")
+        vol_lines = [f"  {n:<6}  {v:.4f} mL" for n, v in zip(names, vols)]
+        stats_ax.text(0, 0.95, "\n".join(vol_lines),
+                      fontsize=9, family="monospace", va="top")
+
+        i_up, j_up = np.triu_indices(len(vols), 1)
+        off = mats["absolute"][i_up, j_up]
+        mean_vol = float(vols.mean())
+        stats_lines = [
+            f"pairs        : {len(off)}",
+            f"mean |Δ|     : {off.mean():.4f} mL",
+            f"          rel: {100*off.mean()/mean_vol:.3f} %",
+            f"max  |Δ|     : {off.max():.4f} mL",
+            f"          rel: {100*off.max()/mean_vol:.3f} %",
+            f"min  |Δ|     : {off.min():.4f} mL",
+            f"          rel: {100*off.min()/mean_vol:.3f} %",
+            "",
+            f"mean vol     : {vols.mean():.4f} mL",
+            f"std          : {vols.std(ddof=1):.4f} mL",
+            f"spread       : {vols.max()-vols.min():.4f} mL",
+        ]
+        stats_ax.text(
+            0, 0.35,
+            "Statistics",
+            fontsize=11, fontweight="bold", va="top",
+        )
+        stats_ax.text(
+            0, 0.30,
+            "\n".join(stats_lines),
+            fontsize=9, family="monospace", va="top",
+        )
+
+        fig.text(
+            0.5, 0.08,
+            "Cell value = |row vol − col vol| (mL), second line = relative %",
+            ha="center", fontsize=9, color="#555",
+        )
+
+        pdf.savefig(fig, bbox_inches="tight")
+        plt.close(fig)
+
+
 def _page_detail_table(pdf: PdfPages, rows: list[Row]) -> None:
     fig = plt.figure(figsize=(11.7, 8.3))
     fig.suptitle("Per-measurement details", fontsize=14, fontweight="bold", y=0.96)
@@ -404,6 +504,7 @@ def generate_report(
         _page_title(pdf, title, csv_path, rows, stats)
         _page_summary_table(pdf, stats)
         _page_bar_chart(pdf, rows)
+        _page_diff_matrix(pdf, rows)
         _page_detail_table(pdf, rows)
 
         # PDF metadata

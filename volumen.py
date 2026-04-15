@@ -23,6 +23,7 @@ from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
 from lib.merge_marker import merge_marker
 from lib.merge_robot import merge_robot
+from lib.matrix import run_matrix
 from lib.report import generate_report
 from lib.plane import (
     adjust_rotation_interactive,
@@ -504,7 +505,7 @@ def cmd_compare(args: argparse.Namespace) -> None:
         print(f"[compare] skipping robot: {args.config_robot} not found")
     if not variants:
         raise SystemExit("must provide at least one valid --config-marker or --config-robot")
-    if any(label == "robot" for _, label in variants) and not args.poses:
+    if any(label == "robot" for _, label, _p in variants) and not args.poses:
         raise SystemExit("--poses path/to/pozicije.txt is required when --config-robot is used")
 
     icp_modes = ["on", "off"] if args.icp == "both" else [args.icp]
@@ -622,6 +623,16 @@ def cmd_report(args: argparse.Namespace) -> None:
         csv_path=args.csv,
         out_pdf=args.out,
         title=args.title,
+    )
+
+
+def cmd_matrix(args: argparse.Namespace) -> None:
+    """Print and optionally save the pairwise run-vs-run difference matrix."""
+    run_matrix(
+        csv_path=args.csv,
+        out_csv=args.out,
+        strategy=args.strategy,
+        icp=args.icp,
     )
 
 
@@ -763,6 +774,19 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--out", default="results/report.pdf", help="Output PDF path")
     rep.add_argument("--title", help="Report title (default: derived from CSV filename)")
     rep.set_defaults(func=cmd_report)
+
+    # matrix — pairwise run-vs-run difference table
+    mx = sub.add_parser(
+        "matrix",
+        help="Print (and optionally save) the pairwise run-vs-run volume difference matrix",
+    )
+    mx.add_argument("--csv", default="results/compare.csv", help="Input compare CSV")
+    mx.add_argument("--out", help="Output matrix CSV (optional)")
+    mx.add_argument("--strategy", choices=["marker", "robot"],
+                   help="Filter to one strategy (default: use all rows)")
+    mx.add_argument("--icp", choices=["on", "off"],
+                   help="Filter to one icp mode (default: use all rows)")
+    mx.set_defaults(func=cmd_matrix)
 
     # diagnose — cross-run scan-by-scan comparison
     g = sub.add_parser(
