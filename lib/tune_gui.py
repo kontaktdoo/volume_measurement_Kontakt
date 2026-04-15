@@ -28,7 +28,7 @@ import open3d.visualization.rendering as rendering
 from scipy.spatial.transform import Rotation as R
 
 
-PREVIEW_VOXEL = 0.002  # 2 mm — coarse enough for live updates, still visible
+PREVIEW_VOXEL = 0.001  # 1 mm — dense enough to show real cavity limits; still responsive
 
 # NOTE: DBSCAN_PREVIEW_VOXEL below MUST equal volume.DBSCAN_PREVIEW_VOXEL so
 # the tune GUI and the final cluster_largest decide cluster membership at the
@@ -134,13 +134,11 @@ def tune_tilt_and_crop(
             (tilted_pts[:, 1] >= state["y_min"]) & (tilted_pts[:, 1] <= state["y_max"]) &
             (tilted_pts[:, 2] >= state["z_min"]) & (tilted_pts[:, 2] <= state["z_max"])
         )
-        colors = np.where(
-            keep[:, None],
-            np.array([0.20, 0.85, 0.30]),
-            np.array([0.45, 0.45, 0.45]),
-        )
-        display = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(tilted_pts))
-        display.colors = o3d.utility.Vector3dVector(colors)
+        # Show ONLY kept points so the crop boundary is visible directly —
+        # where the green cloud ends is the actual edge, not a shade difference.
+        kept_pts = tilted_pts[keep]
+        display = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(kept_pts))
+        display.paint_uniform_color([0.20, 0.85, 0.30])
 
         aabb_box = o3d.geometry.AxisAlignedBoundingBox(
             [state["x_min"], state["y_min"], state["z_min"]],
@@ -152,7 +150,8 @@ def tune_tilt_and_crop(
         frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.015)
 
         scene.scene.clear_geometry()
-        scene.scene.add_geometry("pcd", display, point_mat)
+        if len(kept_pts) > 0:
+            scene.scene.add_geometry("pcd", display, point_mat)
         scene.scene.add_geometry("aabb", aabb_lines, line_mat)
         scene.scene.add_geometry("frame", frame, point_mat)
 
@@ -280,7 +279,8 @@ def tune_tilt_and_crop(
     help_lbl = gui.Label(
         "Drag sliders, type exact values in the number fields,\n"
         "or nudge with -/+/--/++ buttons.\n"
-        "Green = kept inside crop, gray = removed.\n"
+        "Only points inside the crop are drawn (green). Red wireframe =\n"
+        "crop AABB. The edge of the green cloud is the real boundary.\n"
         "Accept to save & continue. Close window to cancel."
     )
     panel.add_fixed(int(em * 0.3))

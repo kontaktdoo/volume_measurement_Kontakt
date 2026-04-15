@@ -222,7 +222,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         bounds = crop_interactive(aligned_final)
     else:
         print("Drag sliders / type exact values / nudge with -/+/--/++ buttons.")
-        print("Green = kept, gray = removed. Click Accept when happy.")
+        print("Only points inside the crop are shown (green). Click Accept when happy.")
         T_tilt, bounds = tune_tilt_and_crop(
             aligned,
             initial_tilt=seed_tilt,
