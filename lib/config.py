@@ -30,7 +30,7 @@ class IcpParams:
     voxel_size: float = 0.001
     threshold: float = 0.0005
     max_iteration: int = 200
-    enabled: bool = True
+    enabled: bool = False
 
 
 @dataclass

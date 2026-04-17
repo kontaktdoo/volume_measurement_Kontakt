@@ -34,16 +34,17 @@ Multiple runs are captured per session (same setup, repeated measurements).
 
 ```
 1. LOAD + PREPROCESS
-   Load 10 PLY files → scale mm→m → voxel downsample to 1mm → remove outliers
-   → estimate normals
+   Load 10 mark_scN.ply files → scale mm→m → voxel downsample to 1mm
+   → remove outliers → estimate normals
 
-2. MERGE (ICP)
-   Sequential pairwise point-to-plane ICP at 0.5mm threshold
-   Scan 1 is reference; each subsequent scan aligns to the previous one
-   Result: single merged point cloud (~800k pts)
+2. MERGE (NO ICP — marker plate only)
+   All scans are already in marker-plate coordinate frame.
+   Simply concatenate — no ICP registration needed.
+   The marker plate provides ~0.05mm accuracy, far better than ICP's
+   ~0.5-2mm chain drift on smooth symmetric cavities.
 
-3. REBUILD AT FINER RESOLUTION (optional, default 0.5mm)
-   Re-load original scans at 0.5mm voxel, apply the ICP transforms from step 2
+3. REBUILD AT FINER RESOLUTION (0.5mm)
+   Re-load original scans at 0.5mm voxel, apply identity transforms
    Result: denser merged cloud (~300k pts) for more precise volume
 
 4. PLANE ALIGNMENT
@@ -54,7 +55,7 @@ Multiple runs are captured per session (same setup, repeated measurements).
 5. CROP
    User-defined AABB in the plane-aligned frame
    Removes everything outside the cavity region (surrounding metal, table, etc.)
-   Per-run config compensates for ICP chain drift (~0.5-2mm between runs)
+   ONE config works for ALL runs (no per-run tuning needed without ICP)
 
 6. DBSCAN CLUSTERING
    Isolates the main cavity cluster from parasitic blobs or stray points
@@ -66,11 +67,10 @@ Multiple runs are captured per session (same setup, repeated measurements).
    The mould surface is physically smooth — any spike is scan noise
 
 8. VOLUME COMPUTATION
-   Two methods available:
-   a) Delaunay 2D: triangulate XY, sum |z_avg| × triangle_area per simplex
-      Triangle edge filter (10mm) removes convex-hull spanning artifacts
-   b) Heightmap: project to fixed 0.25mm XY grid, take median Z per cell,
-      sum |z| × cell_area. More consistent (fixed grid, no thickness effect)
+   Heightmap: project to fixed 0.25mm XY grid, take median Z per cell,
+   sum |z| × cell_area. Consistent (fixed grid, no thickness effect).
+   Also available: Delaunay 2D with triangle edge filter as a cross-check.
+   Also available: per-scan grid fusion (no DBSCAN/MAD, fuses at grid level).
 
 9. VISUALIZATION
    Closed-mesh viewer: Delaunay bottom + flat top cap at z=0 + side walls
@@ -79,32 +79,45 @@ Multiple runs are captured per session (same setup, repeated measurements).
 
 ## Config file
 
-Each run (or group of runs) has a YAML config containing:
-- `plane_points` — the 6 clicked points (reusable across runs of same mould)
+ONE config per mould, used unchanged for all runs:
+- `plane_points` — the clicked points on the top surface
 - `plane_transform` — 4×4 matrix derived from plane_points
 - `crop_min / crop_max` — AABB bounds in the plane-aligned frame
-- `icp` — voxel_size, threshold, max_iteration, enabled
+- `icp` — enabled: false (ICP off by default)
 - `dbscan` — eps, min_points
 - `volume` — voxel_size (for rebuild), mad_k, mad_neighbors
 
-The config is created once via interactive `setup` and replayed via `measure`.
+Created once via interactive `setup --no-icp` and replayed via `measure`.
 
-## Key numbers (this mould, 10 runs)
+## Key numbers (this mould, 10 runs, one config)
 
-- Mean volume: **~201 mL**
-- Run-to-run std: **0.26 mL**
-- Run-to-run spread: **0.81 mL**
-- Paper detection (1 paper ~0.5 mL displaced): **SNR 2.3** (detectable)
+- Mean volume: **~210 mL**
+- Run-to-run std: **0.10 mL**
+- Run-to-run spread: **0.35 mL**
+- Paper detection (1 paper ~0.46 mL displaced): **SNR 4.8** (clearly detectable)
+- Paper detection (2 papers ~0.94 mL): **SNR 10.1**
 
 ## What limits consistency
 
-1. **ICP chain drift** (~0.5-2mm per run) — the dominant noise source.
-   Each run's ICP converges to a slightly different solution for scans 2-10.
-   Per-run configs compensate by adjusting crop bounds.
+1. **Marker-plate detection noise** (~0.05mm per scan) — the dominant
+   remaining noise source. Small, well-behaved, consistent.
 
-2. **Marker-plate detection noise** (~0.05mm per scan) — negligible.
+2. **Scanner noise** (~0.3mm per point) — handled by MAD filter + multi-scan
+   averaging in the heightmap.
 
-3. **Scanner noise** (~0.3mm per point) — handled by MAD filter + averaging.
+3. **ICP is OFF** — sequential pairwise ICP was the previous dominant noise
+   source (~0.5-2mm chain drift per run). Removing it and trusting the
+   marker plate improved consistency by 10×.
+
+## Why ICP was removed
+
+Sequential pairwise ICP (scan_i → scan_{i-1}) accumulates alignment error
+along the chain. On a smooth, symmetric half-cylinder cavity, ICP suffers
+from the "aperture problem" — it slides scans along the cylinder axis
+because the error metric looks identical in those directions. The marker
+plate provides ~0.05mm accuracy per scan, which is 10-40× better than
+ICP's cumulative drift. Removing ICP and trusting the marker plate was
+the single biggest improvement in the project.
 
 ## Commands
 

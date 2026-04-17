@@ -199,7 +199,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             voxel_size=args.voxel_size,
             threshold=args.icp_threshold,
             max_iteration=args.icp_iter,
-            enabled=not args.no_icp,
+            enabled=getattr(args, 'use_icp', False),
         ),
         dbscan=DbscanParams(eps=args.dbscan_eps, min_points=args.dbscan_min_points),
         volume=vol,
@@ -818,7 +818,10 @@ def _add_icp_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--voxel-size", type=float, default=0.001, help="ICP voxel size (m); default 1 mm")
     p.add_argument("--icp-threshold", type=float, default=0.0005, help="ICP correspondence threshold (m); default 0.5 mm")
     p.add_argument("--icp-iter", type=int, default=200, help="ICP max iterations per pair")
-    p.add_argument("--no-icp", action="store_true", help="Skip ICP; trust marker alignment alone")
+    p.add_argument("--no-icp", action="store_true", default=True,
+                   help="Skip ICP; trust marker alignment alone (default: ICP off)")
+    p.add_argument("--use-icp", action="store_true",
+                   help="Enable ICP refinement (overrides the default no-ICP)")
 
 
 def build_parser() -> argparse.ArgumentParser:
