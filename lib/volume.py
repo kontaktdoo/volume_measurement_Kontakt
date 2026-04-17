@@ -303,6 +303,7 @@ def volume_heightmap(
     grid_res: float = 0.0005,
     percentile: float = 50.0,
     morph_kernel: int = 3,
+    min_pts_per_cell: int = 1,
 ) -> dict:
     """Compute cavity volume via a 2.5D heightmap approach.
 
@@ -343,12 +344,16 @@ def volume_heightmap(
     cell_key = ix * ny + iy
     unique_keys, inverse = np.unique(cell_key, return_inverse=True)
 
-    # For each unique cell, gather Z values and take percentile
+    # For each unique cell, gather Z values, take percentile, count points
     z_grid = np.full(nx * ny, np.nan)
+    count_grid = np.zeros(nx * ny, dtype=int)
     for idx, key in enumerate(unique_keys):
         mask = inverse == idx
-        cell_z = z[mask]
-        z_grid[key] = np.percentile(cell_z, percentile)
+        cnt = int(mask.sum())
+        count_grid[key] = cnt
+        if cnt >= min_pts_per_cell:
+            z_grid[key] = np.percentile(z[mask], percentile)
+        # else: stays NaN → treated as empty → morphological fill may recover it
 
     z_map = z_grid.reshape(nx, ny)
     occupied = ~np.isnan(z_map)
@@ -388,6 +393,24 @@ def volume_heightmap(
     n_cells = int(occupied.sum())
     n_empty = int((~occupied).sum())
 
+    # Coverage stats
+    count_map = count_grid.reshape(nx, ny)
+    counts_occupied = count_map[occupied]
+    mean_pts_per_cell = float(counts_occupied.mean()) if n_cells > 0 else 0
+    min_pts_per_cell = int(counts_occupied.min()) if n_cells > 0 else 0
+    max_pts_per_cell = int(counts_occupied.max()) if n_cells > 0 else 0
+    low_coverage_cells = int((counts_occupied < 3).sum())  # cells with < 3 pts
+    coverage_pct = 100.0 * (n_cells - low_coverage_cells) / max(n_cells, 1)
+
+    # Max hole size (largest contiguous empty region inside the occupied bounding box)
+    from scipy import ndimage as _ndi
+    empty_inside = ~occupied
+    labeled_holes, n_holes = _ndi.label(empty_inside)
+    max_hole = 0
+    if n_holes > 0:
+        hole_sizes = _ndi.sum(empty_inside, labeled_holes, range(1, n_holes + 1))
+        max_hole = int(max(hole_sizes))
+
     return {
         "m3": vol_m3,
         "L": vol_m3 * 1_000.0,
@@ -397,6 +420,13 @@ def volume_heightmap(
         "n_cells_empty": n_empty,
         "grid_res_mm": grid_res * 1000,
         "n_points": len(pts),
+        "mean_pts_per_cell": mean_pts_per_cell,
+        "min_pts_per_cell": min_pts_per_cell,
+        "max_pts_per_cell": max_pts_per_cell,
+        "low_coverage_cells": low_coverage_cells,
+        "coverage_pct": coverage_pct,
+        "max_hole_cells": max_hole,
+        "max_hole_mm2": max_hole * grid_res * grid_res * 1e6,
     }
 
 
@@ -407,6 +437,17 @@ def print_volume_heightmap(v: dict) -> None:
     print(f"    {v['mL']:.4f} mL")
     print(f"    {v['uL']:.2f} uL")
     print(f"    (grid {v['grid_res_mm']:.1f}mm, {v['n_cells']:,} cells, {v['n_points']:,} input pts)")
+    cov = v.get("coverage_pct")
+    if cov is not None:
+        low = v.get("low_coverage_cells", 0)
+        mean_p = v.get("mean_pts_per_cell", 0)
+        hole = v.get("max_hole_mm2", 0)
+        print(
+            f"    coverage: {cov:.1f}% cells with ≥3 pts  "
+            f"(mean {mean_p:.1f} pts/cell, {low} sparse cells)"
+        )
+        if hole > 0:
+            print(f"    max hole: {hole:.2f} mm²  ({v.get('max_hole_cells', 0)} cells)")
 
 
 def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:

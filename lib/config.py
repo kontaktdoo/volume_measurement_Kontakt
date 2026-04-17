@@ -54,6 +54,12 @@ class VolumeParams:
     # 0 = disabled. 3.0 = removes only clear spikes. 2.5 = moderate.
     mad_k: float = 0.0
     mad_neighbors: int = 30
+    # Minimum points per heightmap cell. Cells with fewer points are
+    # removed before the heightmap integral. Morphological filling then
+    # interpolates small gaps.
+    # 1 = keep all cells (default, best std=0.10).
+    # 2 = remove single-point cells (removes noise, but slightly worse std=0.15).
+    min_pts_per_cell: int = 1
 
 
 @dataclass
