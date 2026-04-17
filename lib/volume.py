@@ -533,6 +533,52 @@ def _mesh_volume_fast(mesh: o3d.geometry.TriangleMesh) -> float:
     return abs(float(signed.sum()))
 
 
+def smooth_mesh_volume_locked(
+    mesh: o3d.geometry.TriangleMesh,
+    taubin_iterations: int = 40,
+    taubin_lambda: float = 0.5,
+    taubin_mu: float = -0.53,
+) -> o3d.geometry.TriangleMesh:
+    """Taubin smoothing with volume lock.
+
+    Taubin smoothing alternates shrink (lambda) and inflate (mu) steps to
+    suppress high-frequency noise without the shrinkage of plain Laplacian
+    smoothing. After smoothing, we measure the volume change and uniformly
+    scale the mesh to restore the original volume.
+
+    This makes the mesh visually clean (no scan-noise bumps) while
+    preserving the volume integral exactly.
+    """
+    if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
+        return mesh
+
+    vol_before = _mesh_volume_fast(mesh)
+
+    smoothed = mesh.filter_smooth_taubin(
+        number_of_iterations=taubin_iterations,
+        lambda_filter=taubin_lambda,
+        mu=taubin_mu,
+    )
+    smoothed.compute_vertex_normals()
+
+    vol_after = _mesh_volume_fast(smoothed)
+    if vol_after > 1e-15 and vol_before > 1e-15:
+        # Cubic-root scale factor restores original volume
+        scale = (vol_before / vol_after) ** (1.0 / 3.0)
+        center = smoothed.get_center()
+        smoothed.scale(scale, center=center)
+        vol_final = _mesh_volume_fast(smoothed)
+        print(
+            f"  [smooth] Taubin {taubin_iterations} iters → "
+            f"vol {vol_before*1e6:.2f} → {vol_after*1e6:.2f} → "
+            f"scaled back to {vol_final*1e6:.2f} cm³ "
+            f"(scale={scale:.6f})",
+            flush=True,
+        )
+
+    return smoothed
+
+
 def verify_closed_mesh(
     mesh: o3d.geometry.TriangleMesh,
     expected_volume_m3: float,

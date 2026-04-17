@@ -38,6 +38,7 @@ from lib.volume import (
     cluster_largest,
     mad_filter,
     print_volume,
+    smooth_mesh_volume_locked,
     verify_closed_mesh,
     volume_delaunay,
 )
@@ -375,10 +376,19 @@ def cmd_setup(args: argparse.Namespace) -> None:
         f"  mesh volume    : {check['mesh_volume_m3']*1e6:.4f} cm³  (should match)\n"
         f"  relative diff  : {check['rel_diff']*100:.3f} %"
     )
+    # Show raw mesh first
     closed_mesh.paint_uniform_color([0.25, 0.55, 0.95])
     show(
         closed_mesh,
-        window_name=f"Closed volume: {v['mL']:.2f} mL  ({v['m3']*1e6:.2f} cm³) — close to continue",
+        window_name=f"Closed volume (raw): {v['mL']:.2f} mL — close to continue",
+    )
+
+    # Taubin-smooth the mesh with volume lock, then show
+    smoothed = smooth_mesh_volume_locked(closed_mesh)
+    smoothed.paint_uniform_color([0.15, 0.75, 0.55])
+    show(
+        smoothed,
+        window_name=f"Closed volume (smoothed): {v['mL']:.2f} mL — close to continue",
     )
 
     # 7. save config
@@ -491,10 +501,11 @@ def cmd_measure(args: argparse.Namespace) -> None:
 
     if args.show:
         closed_mesh = build_closed_volume_mesh(largest, plane_z=0.0)
-        closed_mesh.paint_uniform_color([0.25, 0.55, 0.95])
+        smoothed = smooth_mesh_volume_locked(closed_mesh)
+        smoothed.paint_uniform_color([0.15, 0.75, 0.55])
         show(
-            closed_mesh,
-            window_name=f"{Path(args.run).name}: {v['mL']:.2f} mL — close to continue",
+            smoothed,
+            window_name=f"{Path(args.run).name}: {v['mL']:.2f} mL (smoothed) — close to continue",
         )
 
 
