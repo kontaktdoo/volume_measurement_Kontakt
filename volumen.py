@@ -323,7 +323,15 @@ def cmd_setup(args: argparse.Namespace) -> None:
     largest_disp = copy.deepcopy(largest)
     largest_disp.normals = o3d.utility.Vector3dVector()
     largest_disp.paint_uniform_color([0.20, 0.85, 0.30])
-    show(largest_disp, window_name="Largest cluster (fed to volume calc) — close to continue")
+    show(largest_disp, window_name="Largest cluster — close to continue")
+
+    # 5.5. MAD smoothing (if enabled) + show the smoothened result
+    if cfg.volume.mad_k > 0:
+        largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
+        smooth_disp = copy.deepcopy(largest)
+        smooth_disp.normals = o3d.utility.Vector3dVector()
+        smooth_disp.paint_uniform_color([0.15, 0.70, 0.90])
+        show(smooth_disp, window_name=f"Smoothened (MAD k={cfg.volume.mad_k}, {len(largest.points):,} pts) — close to continue")
 
     # 6. volume
     print("\n--- volume ---")
