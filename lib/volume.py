@@ -69,21 +69,61 @@ def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
     return abs((z1 + z2 + z3) * cross2 / 6.0)
 
 
-def volume_delaunay(pcd: o3d.geometry.PointCloud) -> dict:
+def _filter_long_triangles(
+    simplices: np.ndarray,
+    xy: np.ndarray,
+    max_edge: float,
+) -> np.ndarray:
+    """Drop Delaunay simplices whose longest XY edge exceeds `max_edge`.
+
+    These are the convex-hull-spanning triangles that bridge across
+    concavities in the cavity footprint (e.g., from the bottle neck to the
+    body). They add phantom volume and render as long floating strips in the
+    mesh. Real surface triangles at 1 mm voxel spacing have edges ~1-2 mm;
+    the spanning ones are 10-50 mm.
+    """
+    v0 = xy[simplices[:, 0]]
+    v1 = xy[simplices[:, 1]]
+    v2 = xy[simplices[:, 2]]
+    e01 = np.linalg.norm(v1 - v0, axis=1)
+    e12 = np.linalg.norm(v2 - v1, axis=1)
+    e20 = np.linalg.norm(v0 - v2, axis=1)
+    max_e = np.maximum(np.maximum(e01, e12), e20)
+    return simplices[max_e <= max_edge]
+
+
+# Default max triangle edge in XY (meters). Any Delaunay triangle with an
+# edge longer than this in the XY projection is dropped — it's spanning
+# air across a concavity, not covering real cavity surface. 10 mm is safe
+# for 1 mm voxel-downsampled clouds (real edges ~1-2 mm, spanning ones
+# ~10-50 mm).
+DEFAULT_MAX_EDGE = 0.010
+
+
+def volume_delaunay(
+    pcd: o3d.geometry.PointCloud,
+    max_edge: float = DEFAULT_MAX_EDGE,
+) -> dict:
     pts = np.asarray(pcd.points)
     if pts.shape[0] < 3:
         raise ValueError(f"Need ≥3 points; got {pts.shape[0]}")
     xy = pts[:, :2]
     tri = Delaunay(xy)
+    simplices = tri.simplices
+    n_raw = len(simplices)
+    if max_edge > 0:
+        simplices = _filter_long_triangles(simplices, xy, max_edge)
+    n_kept = len(simplices)
     vol_m3 = 0.0
-    for simplex in tri.simplices:
+    for simplex in simplices:
         vol_m3 += _triangle_volume(pts[simplex[0]], pts[simplex[1]], pts[simplex[2]])
     return {
         "m3": vol_m3,
         "L": vol_m3 * 1_000.0,
         "mL": vol_m3 * 1_000_000.0,
         "uL": vol_m3 * 1_000_000_000.0,
-        "n_triangles": int(len(tri.simplices)),
+        "n_triangles": n_kept,
+        "n_triangles_dropped": n_raw - n_kept,
         "n_points": int(pts.shape[0]),
     }
 
@@ -94,13 +134,16 @@ def print_volume(v: dict) -> None:
     print(f"    {v['L']:.6f} L")
     print(f"    {v['mL']:.4f} mL")
     print(f"    {v['uL']:.2f} uL")
-    print(f"    (from {v['n_points']} points, {v['n_triangles']} triangles)")
+    dropped = v.get('n_triangles_dropped', 0)
+    drop_str = f", {dropped} spanning dropped" if dropped else ""
+    print(f"    (from {v['n_points']} points, {v['n_triangles']} triangles{drop_str})")
 
 
 def build_closed_volume_mesh(
     pcd: o3d.geometry.PointCloud,
     plane_z: float = 0.0,
     snap_tol: float = 0.001,
+    max_edge: float = DEFAULT_MAX_EDGE,
 ) -> o3d.geometry.TriangleMesh:
     """Build a watertight mesh of the region whose volume we computed:
         - bottom surface: Delaunay 2D triangulation of the cavity points
@@ -131,6 +174,10 @@ def build_closed_volume_mesh(
     xy = pts[:, :2]
     tri = Delaunay(xy)
     simplices_all = tri.simplices.astype(np.int64)  # scipy: CCW viewed from +z
+
+    # Drop convex-hull-spanning triangles (long XY edges bridging concavities).
+    if max_edge > 0:
+        simplices_all = _filter_long_triangles(simplices_all, xy, max_edge).astype(np.int64)
 
     # A bottom point that already sits on the top plane (post-snap) is its own
     # top-cap vertex. Only create a fresh top vertex for points strictly below.
