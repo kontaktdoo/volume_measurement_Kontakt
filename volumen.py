@@ -180,6 +180,18 @@ def cmd_setup(args: argparse.Namespace) -> None:
     skip = _parse_skip(args.skip)
     prior, prior_path = _resolve_seed_config(args)
 
+    # Volume params: inherit from prior config if available (so --from seeds
+    # mad_k + volume_voxel), but CLI args override if explicitly provided.
+    if prior is not None:
+        vol = prior.volume
+        # Override only if user explicitly passed non-default CLI values
+        if args.volume_voxel != 0.001:
+            vol = VolumeParams(voxel_size=args.volume_voxel, mad_k=vol.mad_k, mad_neighbors=vol.mad_neighbors)
+        if args.mad_k != 0.0:
+            vol = VolumeParams(voxel_size=vol.voxel_size, mad_k=args.mad_k, mad_neighbors=vol.mad_neighbors)
+    else:
+        vol = VolumeParams(voxel_size=args.volume_voxel, mad_k=args.mad_k)
+
     cfg = CalibConfig(
         strategy=args.strategy,
         skip_scans=sorted(skip),
@@ -190,7 +202,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             enabled=not args.no_icp,
         ),
         dbscan=DbscanParams(eps=args.dbscan_eps, min_points=args.dbscan_min_points),
-        volume=VolumeParams(voxel_size=args.volume_voxel, mad_k=args.mad_k),
+        volume=vol,
     )
 
     print("\n" + "=" * 72)
