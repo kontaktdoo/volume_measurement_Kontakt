@@ -36,8 +36,8 @@ PREVIEW_VOXEL = 0.001  # 1 mm — dense enough to show real cavity limits; still
 from .volume import DBSCAN_PREVIEW_VOXEL as _VOLUME_DBSCAN_VOXEL  # noqa: E402
 
 # Step sizes for - / + (small) and -- / ++ (large) buttons, per parameter kind.
-TILT_STEP_SMALL = 0.1      # deg
-TILT_STEP_BIG   = 1.0      # deg
+TILT_STEP_SMALL = 0.01     # deg — fine nudge
+TILT_STEP_BIG   = 0.1      # deg
 # Crop steps sized to match the scanner's native ~0.17 mm point-to-point
 # spacing, so the fine nudge buttons move below one voxel at a time.
 CROP_STEP_SMALL = 0.0001   # m  (0.1 mm  — finer than scanner p2p)
@@ -237,9 +237,9 @@ def tune_tilt_and_crop(
     panel.add_child(gui.Label("— Tilt (degrees) —"))
     tilt_range = (-15.0, 15.0)
     yaw_range  = (-180.0, 180.0)
-    make_param_row(panel, "rx", "rx pitch", tilt_range, defaults["rx"], "{:+.2f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
-    make_param_row(panel, "ry", "ry roll",  tilt_range, defaults["ry"], "{:+.2f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
-    make_param_row(panel, "rz", "rz yaw",   yaw_range,  defaults["rz"], "{:+.2f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
+    make_param_row(panel, "rx", "rx pitch", tilt_range, defaults["rx"], "{:+.3f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
+    make_param_row(panel, "ry", "ry roll",  tilt_range, defaults["ry"], "{:+.3f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
+    make_param_row(panel, "rz", "rz yaw",   yaw_range,  defaults["rz"], "{:+.3f}°", TILT_STEP_SMALL, TILT_STEP_BIG)
 
     panel.add_fixed(int(em * 0.35))
     panel.add_child(gui.Label("— Crop (meters) —"))

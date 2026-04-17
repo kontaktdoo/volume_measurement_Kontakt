@@ -20,7 +20,7 @@ from scipy.spatial import Delaunay, cKDTree
 
 # Voxel size used for DBSCAN clustering. MUST match tune_gui.DBSCAN_PREVIEW_VOXEL
 # so the tune preview and the final clustering decide membership identically.
-DBSCAN_PREVIEW_VOXEL = 0.002  # 2 mm
+DBSCAN_PREVIEW_VOXEL = 0.001  # 1 mm — matches tune GUI density
 
 
 def cluster_largest(
