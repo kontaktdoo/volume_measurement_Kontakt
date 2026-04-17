@@ -122,6 +122,117 @@ def mad_filter(
     return pcd.select_by_index(np.where(keep)[0].tolist())
 
 
+def volume_heightmap(
+    pcd: o3d.geometry.PointCloud,
+    grid_res: float = 0.0005,
+    percentile: float = 50.0,
+    morph_kernel: int = 3,
+) -> dict:
+    """Compute cavity volume via a 2.5D heightmap approach.
+
+    Instead of Delaunay triangulation over raw 3D points, project to a fixed
+    XY grid, pick one representative Z per cell (percentile), and sum
+    |z| × cell_area. No DBSCAN needed, no surface thickness effect, and the
+    fixed grid gives deterministic results regardless of small cloud shifts.
+
+    Args:
+        pcd: cropped point cloud with cavity at z<0 and plane at z≈0.
+        grid_res: XY cell size in meters (default 0.5 mm).
+        percentile: which Z percentile per cell to use.
+            50 = median (robust to noise, recommended for smooth moulds).
+            10 = deep floor (sensitive to noise, picks the deepest scan point).
+        morph_kernel: kernel size for binary morphological closing/opening on
+            the occupancy mask. Seals small gaps from scan shadows. 0 = skip.
+
+    Returns dict with m3, L, mL, uL, n_cells, n_cells_empty, grid_res.
+    """
+    from scipy import ndimage
+
+    pts = np.asarray(pcd.points)
+    if len(pts) < 3:
+        raise ValueError(f"Need ≥3 points; got {len(pts)}")
+
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+
+    # Build grid indices
+    ix = np.floor(x / grid_res).astype(np.int64)
+    iy = np.floor(y / grid_res).astype(np.int64)
+    # Shift to 0-based
+    ix -= ix.min()
+    iy -= iy.min()
+    nx = int(ix.max()) + 1
+    ny = int(iy.max()) + 1
+
+    # Accumulate Z values per cell
+    cell_key = ix * ny + iy
+    unique_keys, inverse = np.unique(cell_key, return_inverse=True)
+
+    # For each unique cell, gather Z values and take percentile
+    z_grid = np.full(nx * ny, np.nan)
+    for idx, key in enumerate(unique_keys):
+        mask = inverse == idx
+        cell_z = z[mask]
+        z_grid[key] = np.percentile(cell_z, percentile)
+
+    z_map = z_grid.reshape(nx, ny)
+    occupied = ~np.isnan(z_map)
+
+    # Morphological closing + opening to seal small gaps
+    if morph_kernel > 0:
+        struct = np.ones((morph_kernel, morph_kernel), dtype=bool)
+        closed = ndimage.binary_closing(occupied, structure=struct)
+        opened = ndimage.binary_opening(closed, structure=struct)
+        # Keep the largest connected component
+        labeled, n_labels = ndimage.label(opened)
+        if n_labels > 0:
+            sizes = ndimage.sum(opened, labeled, range(1, n_labels + 1))
+            largest = int(np.argmax(sizes)) + 1
+            final_mask = labeled == largest
+        else:
+            final_mask = opened
+        # For cells that morphology added (were empty but got filled),
+        # fill their Z with the mean of their occupied neighbors
+        newly_filled = final_mask & ~occupied
+        if newly_filled.any():
+            # Use the mean Z of the surrounding occupied cells
+            mean_z = ndimage.uniform_filter(
+                np.where(occupied, z_map, 0), size=morph_kernel
+            )
+            count = ndimage.uniform_filter(
+                occupied.astype(float), size=morph_kernel
+            )
+            count = np.maximum(count, 1e-9)
+            z_map[newly_filled] = mean_z[newly_filled] / count[newly_filled]
+        occupied = final_mask
+
+    # Volume = sum of |z| × cell_area for occupied cells
+    cell_area = grid_res * grid_res
+    z_occupied = z_map[occupied]
+    vol_m3 = float(np.sum(np.abs(z_occupied)) * cell_area)
+    n_cells = int(occupied.sum())
+    n_empty = int((~occupied).sum())
+
+    return {
+        "m3": vol_m3,
+        "L": vol_m3 * 1_000.0,
+        "mL": vol_m3 * 1_000_000.0,
+        "uL": vol_m3 * 1_000_000_000.0,
+        "n_cells": n_cells,
+        "n_cells_empty": n_empty,
+        "grid_res_mm": grid_res * 1000,
+        "n_points": len(pts),
+    }
+
+
+def print_volume_heightmap(v: dict) -> None:
+    print("  Volume (heightmap):")
+    print(f"    {v['m3']:.9f} m^3")
+    print(f"    {v['L']:.6f} L")
+    print(f"    {v['mL']:.4f} mL")
+    print(f"    {v['uL']:.2f} uL")
+    print(f"    (grid {v['grid_res_mm']:.1f}mm, {v['n_cells']:,} cells, {v['n_points']:,} input pts)")
+
+
 def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
     x1, y1, z1 = p1
     x2, y2, z2 = p2
