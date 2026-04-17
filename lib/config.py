@@ -37,6 +37,10 @@ class IcpParams:
 class DbscanParams:
     eps: float = 0.003
     min_points: int = 10
+    # If True, eps is auto-derived from median nearest-neighbor distance
+    # of the preview cloud × eps_auto_mult. The manual eps value is ignored.
+    eps_auto: bool = False
+    eps_auto_mult: float = 2.0
 
 
 @dataclass

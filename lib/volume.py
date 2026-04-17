@@ -25,13 +25,38 @@ DBSCAN_PREVIEW_VOXEL = 0.002  # 2 mm — coarser than the crop GUI (1mm) but kee
 # sparse at 2mm become connected, merging wanted and unwanted clusters.
 
 
+def auto_eps(pcd: o3d.geometry.PointCloud, multiplier: float = 2.0) -> float:
+    """Derive DBSCAN eps from the cloud's median nearest-neighbor distance.
+
+    This adapts to whatever point density the cloud has — whether 0.17 mm
+    scanner native, 0.5 mm volume voxel, or 2 mm DBSCAN preview. Multiplier
+    controls how generous the connectivity is (1.5 = tight, 2.0 = default,
+    3.0 = loose).
+    """
+    pts = np.asarray(pcd.points)
+    if len(pts) < 10:
+        return 0.003  # fallback
+    tree = cKDTree(pts)
+    dists, _ = tree.query(pts, k=2)  # k=2: nearest neighbor (k=1 is self)
+    nn_dists = dists[:, 1]
+    median_nn = float(np.median(nn_dists))
+    eps = median_nn * multiplier
+    return eps
+
+
 def cluster_largest(
     pcd: o3d.geometry.PointCloud,
     eps: float = 0.003,
     min_points: int = 10,
     preview_voxel: float = DBSCAN_PREVIEW_VOXEL,
+    eps_auto: bool = False,
+    eps_auto_mult: float = 2.0,
 ) -> o3d.geometry.PointCloud:
     """Downsample → DBSCAN → find largest cluster → lift back to full resolution.
+
+    If ``eps_auto`` is True, eps is derived from the preview cloud's median
+    nearest-neighbor distance × ``eps_auto_mult``, ignoring the passed ``eps``.
+    This adapts to whatever density the preview has.
 
     The lift: a full-res point is kept iff there's a largest-cluster preview
     point within (preview_voxel * 1.5). This matches the visual grouping the
@@ -40,6 +65,11 @@ def cluster_largest(
     if len(pcd.points) == 0:
         return pcd
     preview = pcd.voxel_down_sample(preview_voxel)
+
+    if eps_auto:
+        eps = auto_eps(preview, multiplier=eps_auto_mult)
+        print(f"  [auto eps] median_nn × {eps_auto_mult} = {eps*1000:.3f} mm", flush=True)
+
     labels = np.asarray(
         preview.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False)
     )

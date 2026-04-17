@@ -330,7 +330,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
 
     # 5. DBSCAN largest cluster (consistent with what tune_dbscan showed)
     print("\n--- DBSCAN largest cluster ---")
-    largest = cluster_largest(cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points)
+    largest = cluster_largest(cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points, eps_auto=cfg.dbscan.eps_auto, eps_auto_mult=cfg.dbscan.eps_auto_mult)
     print(f"Largest cluster: {len(largest.points)} points")
     largest_disp = copy.deepcopy(largest)
     largest_disp.normals = o3d.utility.Vector3dVector()
@@ -459,7 +459,7 @@ def cmd_measure(args: argparse.Namespace) -> None:
         )
         return
 
-    largest = cluster_largest(aligned_cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points)
+    largest = cluster_largest(aligned_cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points, eps_auto=cfg.dbscan.eps_auto, eps_auto_mult=cfg.dbscan.eps_auto_mult)
     print(f"Largest cluster: {len(largest.points)} points")
 
     if len(largest.points) < 10:
@@ -561,7 +561,8 @@ def _measure_one(
         return {**row, "_cache": "miss"}
 
     largest = cluster_largest(
-        cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points
+        cropped, eps=cfg.dbscan.eps, min_points=cfg.dbscan.min_points,
+        eps_auto=cfg.dbscan.eps_auto, eps_auto_mult=cfg.dbscan.eps_auto_mult,
     )
     if len(largest.points) < 10:
         row = {
