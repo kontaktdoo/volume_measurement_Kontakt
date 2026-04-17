@@ -10,6 +10,41 @@ import open3d as o3d
 MM_TO_M = 1.0 / 1000.0
 
 
+def rebuild_at_resolution(
+    run_dir: str | Path,
+    transforms: list,
+    voxel_size: float = 0,
+    skip_indices: set | None = None,
+) -> "o3d.geometry.PointCloud":
+    """Re-load scans at a finer voxel size and apply pre-computed ICP transforms.
+
+    Used when the volume computation needs more points than the ICP merge used.
+    voxel_size=0 means full resolution (no downsampling).
+    """
+    from .io_plys import list_marker_scans, scan_index
+    all_files = list_marker_scans(run_dir)
+    files = [f for f in all_files if scan_index(f, "mark_sc") not in (skip_indices or set())]
+    merged = o3d.geometry.PointCloud()
+    for i, f in enumerate(files):
+        pcd = load_scaled(f)
+        if voxel_size > 0:
+            pcd = voxel_down(pcd, voxel_size)
+        pcd.transform(transforms[i])
+        merged += pcd
+    return merged
+
+
+def scan1_centroid(run_dir: str | Path) -> np.ndarray:
+    """Load mark_sc1.ply from a run folder, scale mm→m, return its centroid."""
+    from .io_plys import list_marker_scans
+    files = list_marker_scans(run_dir)
+    pcd = o3d.io.read_point_cloud(str(files[0]))
+    if len(pcd.points) == 0:
+        raise ValueError(f"scan 1 is empty: {files[0]}")
+    pcd.scale(MM_TO_M, center=np.zeros(3))
+    return np.asarray(pcd.points).mean(axis=0)
+
+
 def load_scaled(path: str | Path) -> o3d.geometry.PointCloud:
     pcd = o3d.io.read_point_cloud(str(path))
     if len(pcd.points) == 0:

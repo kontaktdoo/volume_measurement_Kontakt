@@ -29,12 +29,14 @@ def _cfg_signature(cfg: CalibConfig) -> str:
     """Deterministic short hash of the config fields that affect the measurement."""
     d = {
         "strategy": cfg.strategy,
+        "scan1_ref_centroid": cfg.scan1_ref_centroid,
         "plane_transform": cfg.plane_transform,
         "crop_min": list(cfg.crop_min),
         "crop_max": list(cfg.crop_max),
         "skip_scans": sorted(cfg.skip_scans),
         "icp": asdict(cfg.icp),
         "dbscan": asdict(cfg.dbscan),
+        "volume": asdict(cfg.volume),
     }
     s = json.dumps(d, sort_keys=True, default=float)
     return hashlib.sha256(s.encode()).hexdigest()[:12]

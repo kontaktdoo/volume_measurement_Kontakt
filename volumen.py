@@ -18,11 +18,12 @@ import numpy as np
 import open3d as o3d
 
 from lib.cache import cache_path, load_cached_result, save_cached_result
-from lib.config import CalibConfig, DbscanParams, IcpParams, load_config, save_config
+from lib.config import CalibConfig, DbscanParams, IcpParams, VolumeParams, load_config, save_config
 from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
 from lib.merge_marker import merge_marker
 from lib.merge_robot import merge_robot
+from lib.preproc import rebuild_at_resolution, scan1_centroid
 from lib.matrix import run_matrix
 from lib.report import generate_report
 from lib.plane import (
@@ -35,6 +36,7 @@ from lib.viz import coord_frame, show
 from lib.volume import (
     build_closed_volume_mesh,
     cluster_largest,
+    mad_filter,
     print_volume,
     verify_closed_mesh,
     volume_delaunay,
@@ -68,6 +70,55 @@ def _run_merge(cfg: CalibConfig, run_dir: str, poses_file: str | None = None):
             )
         return merge_robot(run_dir, poses_file=poses_file, **common)
     raise NotImplementedError(f"strategy={cfg.strategy!r}")
+
+
+def _correct_scan1_drift(
+    merged: o3d.geometry.PointCloud,
+    run_dir: str,
+    cfg: CalibConfig,
+) -> o3d.geometry.PointCloud:
+    """Shift merged cloud so scan 1's centroid matches the setup run's."""
+    if cfg.scan1_ref_centroid is None:
+        return merged
+    ref = np.asarray(cfg.scan1_ref_centroid)
+    current = scan1_centroid(run_dir)
+    delta = ref - current
+    mag_mm = float(np.linalg.norm(delta)) * 1000
+    if mag_mm > 0.01:
+        print(
+            f"  [drift correction] scan1 Δ = [{delta[0]*1000:+.3f}, {delta[1]*1000:+.3f}, {delta[2]*1000:+.3f}] mm  "
+            f"(|Δ| = {mag_mm:.3f} mm)",
+            flush=True,
+        )
+    merged.translate(delta)
+    return merged
+
+
+def _maybe_rebuild_finer(
+    result,
+    run_dir: str,
+    cfg: CalibConfig,
+) -> o3d.geometry.PointCloud:
+    """If volume.voxel_size is finer than icp.voxel_size, re-load scans at
+    the finer resolution and apply the ICP transforms. Otherwise return the
+    merge output directly."""
+    vol_voxel = cfg.volume.voxel_size
+    icp_voxel = cfg.icp.voxel_size
+    if vol_voxel > 0 and vol_voxel >= icp_voxel:
+        return result.cloud  # same or coarser — no rebuild
+    print(
+        f"  [rebuild] re-loading scans at {'full-res' if vol_voxel == 0 else f'{vol_voxel*1000:.1f}mm'} "
+        f"for volume (ICP was at {icp_voxel*1000:.1f}mm)...",
+        flush=True,
+    )
+    rebuilt = rebuild_at_resolution(
+        run_dir,
+        result.transforms,
+        voxel_size=vol_voxel,
+        skip_indices=set(cfg.skip_scans),
+    )
+    print(f"  [rebuild] {len(rebuilt.points):,} pts", flush=True)
+    return rebuilt
 
 
 def _apply_plane_crop(
@@ -139,6 +190,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             enabled=not args.no_icp,
         ),
         dbscan=DbscanParams(eps=args.dbscan_eps, min_points=args.dbscan_min_points),
+        volume=VolumeParams(voxel_size=args.volume_voxel, mad_k=args.mad_k),
     )
 
     print("\n" + "=" * 72)
@@ -151,9 +203,22 @@ def cmd_setup(args: argparse.Namespace) -> None:
             print(f"  (will save to {args.out})")
     print("=" * 72)
 
-    # 1. merge
+    # 1. merge + drift correction
     result = _run_merge(cfg, args.run, poses_file=args.poses)
     merged = result.cloud
+
+    if prior is not None and prior.scan1_ref_centroid is not None:
+        # Prior config has a saved reference — apply drift correction so this
+        # run's cloud aligns with the setup run's position. Keep the prior's
+        # reference centroid in the new config.
+        merged = _correct_scan1_drift(merged, args.run, prior)
+        cfg.scan1_ref_centroid = list(prior.scan1_ref_centroid)
+    else:
+        # First-time setup: save this run's scan1 centroid as the reference.
+        ref_c = scan1_centroid(args.run)
+        cfg.scan1_ref_centroid = [float(x) for x in ref_c]
+        print(f"  scan1 reference centroid (m): [{ref_c[0]:.6f}, {ref_c[1]:.6f}, {ref_c[2]:.6f}]")
+
     print(f"\nMerged cloud: {len(merged.points)} points. Close window to continue.")
     display = copy.deepcopy(merged)
     display.normals = o3d.utility.Vector3dVector()
@@ -333,7 +398,8 @@ def cmd_measure(args: argparse.Namespace) -> None:
             return
 
     result = _run_merge(cfg, args.run, poses_file=args.poses)
-    merged = result.cloud
+    merged = _maybe_rebuild_finer(result, args.run, cfg)
+    merged = _correct_scan1_drift(merged, args.run, cfg)
 
     # Sanity: show the merged AABB so we can tell if it's in the same frame
     # the config was calibrated in.
@@ -379,6 +445,9 @@ def cmd_measure(args: argparse.Namespace) -> None:
     if len(largest.points) < 10:
         print("[!] No cluster found after DBSCAN; cannot compute volume.")
         return
+
+    if cfg.volume.mad_k > 0:
+        largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
 
     v = volume_delaunay(largest)
     print_volume(v)
@@ -453,7 +522,8 @@ def _measure_one(
             "_cache": "miss",
         }
 
-    merged = result.cloud
+    merged = _maybe_rebuild_finer(result, run_dir, cfg)
+    merged = _correct_scan1_drift(merged, run_dir, cfg)
     aligned = copy.deepcopy(merged).transform(cfg.plane_T)
     aabb = o3d.geometry.AxisAlignedBoundingBox(cfg.crop_min, cfg.crop_max)
     cropped = aligned.crop(aabb)
@@ -485,6 +555,9 @@ def _measure_one(
         }
         save_cached_result(run_dir, cfg, row, config_path=config_path)
         return {**row, "_cache": "miss"}
+
+    if cfg.volume.mad_k > 0:
+        largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
 
     v = volume_delaunay(largest)
     row = {
@@ -749,6 +822,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dbscan-eps", type=float, default=0.003, help="DBSCAN eps (m)")
     s.add_argument("--dbscan-min-points", type=int, default=10, help="DBSCAN min points")
     s.add_argument("--no-gui", action="store_true", help="Use terminal prompts for tilt/crop instead of the GUI")
+    s.add_argument("--volume-voxel", type=float, default=0.001,
+                   help="Voxel size for volume computation (m); 0 = full-res. Default 1 mm (same as ICP).")
+    s.add_argument("--mad-k", type=float, default=0.0,
+                   help="MAD spike filter threshold. 0=disabled, 3.0=mild, 2.5=moderate. Default 0.")
     _add_icp_args(s)
     s.set_defaults(func=cmd_setup)
 

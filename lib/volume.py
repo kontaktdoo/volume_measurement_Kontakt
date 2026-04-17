@@ -58,6 +58,38 @@ def cluster_largest(
     return pcd.select_by_index(keep.tolist())
 
 
+def mad_filter(
+    pcd: o3d.geometry.PointCloud,
+    k: float,
+    n_neighbors: int = 30,
+) -> o3d.geometry.PointCloud:
+    """Remove spike points whose Z deviates > k × MAD from their XY neighbors' median Z.
+
+    The mould cavity is physically smooth — any point that sticks out from
+    its local neighborhood is scan noise. MAD (Median Absolute Deviation) is
+    robust to outliers, so the threshold adapts to the local surface roughness.
+    """
+    pts = np.asarray(pcd.points)
+    if len(pts) < n_neighbors:
+        return pcd
+    xy = pts[:, :2]
+    z = pts[:, 2]
+    tree = cKDTree(xy)
+    _, indices = tree.query(xy, k=n_neighbors)
+    neighbor_z = z[indices]
+    med_z = np.median(neighbor_z, axis=1)
+    mad = np.maximum(np.median(np.abs(neighbor_z - med_z[:, None]), axis=1), 1e-6)
+    keep = np.abs(z - med_z) / mad <= k
+    n_removed = int((~keep).sum())
+    if n_removed > 0:
+        print(
+            f"  [MAD filter k={k}] removed {n_removed:,} spikes "
+            f"({100 * n_removed / len(pts):.1f}%), kept {int(keep.sum()):,}",
+            flush=True,
+        )
+    return pcd.select_by_index(np.where(keep)[0].tolist())
+
+
 def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:
     x1, y1, z1 = p1
     x2, y2, z2 = p2

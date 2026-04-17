@@ -40,8 +40,22 @@ class DbscanParams:
 
 
 @dataclass
+class VolumeParams:
+    # Voxel size for the final volume computation. If smaller than
+    # icp.voxel_size, the pipeline re-loads scans at this finer resolution
+    # (applying the ICP transforms from the coarser merge). Set to 0 for
+    # full resolution. Default matches icp.voxel_size (no rebuild).
+    voxel_size: float = 0.001
+    # MAD-based spike filter applied after DBSCAN, before volume integral.
+    # 0 = disabled. 3.0 = removes only clear spikes. 2.5 = moderate.
+    mad_k: float = 0.0
+    mad_neighbors: int = 30
+
+
+@dataclass
 class CalibConfig:
     strategy: str = "marker"
+    scan1_ref_centroid: list[float] | None = None
     # 3D points (in the un-transformed merged-cloud frame) picked by the user
     # on the top plane during setup. Saved so a later run can offer to reuse
     # them instead of re-picking.
@@ -52,6 +66,7 @@ class CalibConfig:
     skip_scans: list[int] = field(default_factory=list)
     icp: IcpParams = field(default_factory=IcpParams)
     dbscan: DbscanParams = field(default_factory=DbscanParams)
+    volume: VolumeParams = field(default_factory=VolumeParams)
 
     @property
     def plane_T(self) -> np.ndarray:
@@ -67,6 +82,7 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     d = _to_native({
         "strategy": cfg.strategy,
+        "scan1_ref_centroid": cfg.scan1_ref_centroid,
         "plane_points": cfg.plane_points,
         "plane_transform": cfg.plane_transform,
         "crop_min": list(cfg.crop_min),
@@ -74,6 +90,7 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
         "skip_scans": list(cfg.skip_scans),
         "icp": asdict(cfg.icp),
         "dbscan": asdict(cfg.dbscan),
+        "volume": asdict(cfg.volume),
     })
     with open(p, "w") as f:
         yaml.safe_dump(d, f, sort_keys=False, default_flow_style=False)
@@ -82,8 +99,10 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
 def load_config(path: str | Path) -> CalibConfig:
     with open(path) as f:
         d = yaml.safe_load(f)
+    raw_centroid = d.get("scan1_ref_centroid")
     return CalibConfig(
         strategy=d.get("strategy", "marker"),
+        scan1_ref_centroid=list(raw_centroid) if raw_centroid else None,
         plane_points=[list(p) for p in d.get("plane_points", [])],
         plane_transform=d["plane_transform"],
         crop_min=d["crop_min"],
@@ -91,4 +110,5 @@ def load_config(path: str | Path) -> CalibConfig:
         skip_scans=list(d.get("skip_scans", [])),
         icp=IcpParams(**d.get("icp", {})),
         dbscan=DbscanParams(**d.get("dbscan", {})),
+        volume=VolumeParams(**d.get("volume", {})),
     )
