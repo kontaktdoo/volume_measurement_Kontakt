@@ -172,6 +172,132 @@ def mad_filter(
     return pcd.select_by_index(np.where(keep)[0].tolist())
 
 
+def volume_grid_fusion(
+    scan_paths: list,
+    plane_T: np.ndarray,
+    crop_min: list[float],
+    crop_max: list[float],
+    grid_res: float = 0.00025,
+    min_scans: int = 3,
+    voxel_per_scan: float = 0.0005,
+    verbose: bool = True,
+) -> dict:
+    """Per-scan grid fusion: bypass ICP entirely, fuse scans at the grid level.
+
+    Each scan is loaded independently in marker-plate frame, transformed by
+    plane_T, cropped, and projected onto a fixed XY grid. After all scans,
+    cells with data from ≥ min_scans scans get a fused Z = median of all
+    per-scan Z values. Volume = Σ |z_fused| × cell_area.
+
+    This eliminates:
+    - ICP chain drift (no registration between scans)
+    - Surface thickness (one Z per cell per scan, median across scans)
+    - DBSCAN sensitivity (grid + crop define the region)
+    - Per-run config tuning (marker frame is stable)
+
+    Returns dict with volume in all units + coverage stats.
+    """
+    from .preproc import load_scaled, voxel_down
+
+    aabb = o3d.geometry.AxisAlignedBoundingBox(crop_min, crop_max)
+
+    # Determine grid dimensions from crop bounds
+    x_lo, y_lo, z_lo = crop_min
+    x_hi, y_hi, z_hi = crop_max
+    nx = int(np.ceil((x_hi - x_lo) / grid_res))
+    ny = int(np.ceil((y_hi - y_lo) / grid_res))
+    if verbose:
+        print(f"  [grid fusion] grid {nx}×{ny} cells at {grid_res*1000:.2f}mm, {len(scan_paths)} scans", flush=True)
+
+    # Per-cell: collect Z values from each scan
+    # Store as list of lists (one list per cell, each entry = one scan's median Z for that cell)
+    cell_z_lists: dict[int, list[float]] = {}
+
+    for si, spath in enumerate(scan_paths):
+        pcd = load_scaled(spath)
+        if voxel_per_scan > 0:
+            pcd = voxel_down(pcd, voxel_per_scan)
+
+        # Transform to plane-aligned frame
+        pcd.transform(plane_T)
+
+        # Crop
+        pcd = pcd.crop(aabb)
+        pts = np.asarray(pcd.points)
+        if len(pts) == 0:
+            if verbose:
+                print(f"    scan {si+1}/{len(scan_paths)}: 0 pts after crop — skipped", flush=True)
+            continue
+
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+
+        # Bin into grid (relative to crop_min so indices are 0-based)
+        ix = np.clip(np.floor((x - x_lo) / grid_res).astype(int), 0, nx - 1)
+        iy = np.clip(np.floor((y - y_lo) / grid_res).astype(int), 0, ny - 1)
+        cell_key = ix * ny + iy
+
+        # For each cell in this scan, compute median Z (one value per cell per scan)
+        unique_cells = np.unique(cell_key)
+        n_cells_scan = len(unique_cells)
+        for ck in unique_cells:
+            mask = cell_key == ck
+            cell_z_median = float(np.median(z[mask]))
+            if ck not in cell_z_lists:
+                cell_z_lists[ck] = []
+            cell_z_lists[ck].append(cell_z_median)
+
+        if verbose:
+            print(
+                f"    scan {si+1}/{len(scan_paths)} ({spath.name}): "
+                f"{len(pts):,} pts → {n_cells_scan:,} cells",
+                flush=True,
+            )
+
+    # Fuse: for each cell with ≥ min_scans contributions, take median
+    total_cells = nx * ny
+    z_fused = np.full(total_cells, np.nan)
+    scan_counts = np.zeros(total_cells, dtype=int)
+
+    for ck, z_list in cell_z_lists.items():
+        scan_counts[ck] = len(z_list)
+        if len(z_list) >= min_scans:
+            z_fused[ck] = float(np.median(z_list))
+
+    occupied = ~np.isnan(z_fused)
+    n_occupied = int(occupied.sum())
+    n_with_data = int((scan_counts > 0).sum())
+    n_sufficient = n_occupied  # cells with ≥ min_scans
+    coverage = 100.0 * n_sufficient / max(n_with_data, 1)
+    mean_scans = float(scan_counts[scan_counts > 0].mean()) if (scan_counts > 0).any() else 0
+
+    # Volume
+    cell_area = grid_res * grid_res
+    vol_m3 = float(np.nansum(np.abs(z_fused[occupied])) * cell_area)
+
+    if verbose:
+        print(
+            f"  [grid fusion] {n_with_data:,} cells have data, "
+            f"{n_sufficient:,} have ≥{min_scans} scans ({coverage:.1f}%), "
+            f"mean {mean_scans:.1f} scans/cell",
+            flush=True,
+        )
+        print(f"  [grid fusion] volume = {vol_m3*1e6:.4f} mL", flush=True)
+
+    return {
+        "m3": vol_m3,
+        "L": vol_m3 * 1_000.0,
+        "mL": vol_m3 * 1_000_000.0,
+        "uL": vol_m3 * 1_000_000_000.0,
+        "n_cells": n_occupied,
+        "n_cells_with_data": n_with_data,
+        "coverage_pct": coverage,
+        "mean_scans_per_cell": mean_scans,
+        "grid_res_mm": grid_res * 1000,
+        "n_scans": len(scan_paths),
+        "min_scans": min_scans,
+    }
+
+
 def volume_heightmap(
     pcd: o3d.geometry.PointCloud,
     grid_res: float = 0.0005,
