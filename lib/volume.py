@@ -51,20 +51,33 @@ def cluster_largest(
     preview_voxel: float = DBSCAN_PREVIEW_VOXEL,
     eps_auto: bool = False,
     eps_auto_mult: float = 2.0,
+    reattach: bool = True,
+    reattach_mult: float = 2.0,
+    min_keep_fraction: float = 0.5,
 ) -> o3d.geometry.PointCloud:
-    """Downsample → DBSCAN → find largest cluster → lift back to full resolution.
+    """Downsample → DBSCAN → find largest cluster → reattach noise → lift back.
 
     If ``eps_auto`` is True, eps is derived from the preview cloud's median
     nearest-neighbor distance × ``eps_auto_mult``, ignoring the passed ``eps``.
-    This adapts to whatever density the preview has.
+
+    If ``reattach`` is True (default), DBSCAN noise points (label == -1) that
+    are within ``reattach_mult × eps`` of the largest cluster are re-included.
+    DBSCAN labels border points as noise; many of these are legitimate cavity
+    rim points. Re-attaching them recovers the full boundary and stabilizes
+    the volume footprint across runs.
+
+    ``min_keep_fraction`` is a fail-safe: if the largest cluster (after
+    reattach) has fewer than this fraction of the total preview points, skip
+    clustering and return the input unchanged — something went wrong.
 
     The lift: a full-res point is kept iff there's a largest-cluster preview
-    point within (preview_voxel * 1.5). This matches the visual grouping the
-    user saw while tuning.
+    point within (preview_voxel * 1.5).
     """
     if len(pcd.points) == 0:
         return pcd
     preview = pcd.voxel_down_sample(preview_voxel)
+    preview_pts = np.asarray(preview.points)
+    n_preview = len(preview_pts)
 
     if eps_auto:
         eps = auto_eps(preview, multiplier=eps_auto_mult)
@@ -80,9 +93,46 @@ def cluster_largest(
         return pcd
     unique, counts = np.unique(valid, return_counts=True)
     biggest = int(unique[int(np.argmax(counts))])
-    largest_preview_pts = np.asarray(preview.points)[labels == biggest]
-    if len(largest_preview_pts) == 0:
+
+    # Start with the largest cluster's preview points
+    cluster_mask = labels == biggest
+
+    # Re-attach nearby noise points — DBSCAN drops border points as noise,
+    # but many are legitimate rim points of the cavity.
+    if reattach:
+        noise_mask = labels == -1
+        n_noise = int(noise_mask.sum())
+        if n_noise > 0:
+            cluster_pts = preview_pts[cluster_mask]
+            noise_pts = preview_pts[noise_mask]
+            tree_cluster = cKDTree(cluster_pts)
+            dists_to_cluster, _ = tree_cluster.query(noise_pts, k=1)
+            reattach_radius = eps * reattach_mult
+            close_enough = dists_to_cluster < reattach_radius
+            n_reattached = int(close_enough.sum())
+            if n_reattached > 0:
+                # Merge reattached noise indices back into cluster_mask
+                noise_indices = np.where(noise_mask)[0]
+                cluster_mask[noise_indices[close_enough]] = True
+                print(
+                    f"  [reattach] {n_reattached:,} noise pts within "
+                    f"{reattach_radius*1000:.1f}mm re-added to cluster "
+                    f"(was {int(counts.max()):,}, now {int(cluster_mask.sum()):,})",
+                    flush=True,
+                )
+
+    # Fail-safe: if cluster is too small, something went wrong
+    n_cluster = int(cluster_mask.sum())
+    if n_cluster < n_preview * min_keep_fraction:
+        print(
+            f"  [cluster fail-safe] cluster has {n_cluster}/{n_preview} pts "
+            f"({100*n_cluster/n_preview:.0f}%) — below {min_keep_fraction*100:.0f}% threshold. "
+            f"Returning input unchanged.",
+            flush=True,
+        )
         return pcd
+
+    largest_preview_pts = preview_pts[cluster_mask]
     tree = cKDTree(largest_preview_pts)
     full_pts = np.asarray(pcd.points)
     dists, _ = tree.query(full_pts, k=1)
