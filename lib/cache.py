@@ -29,7 +29,6 @@ def _cfg_signature(cfg: CalibConfig) -> str:
     """Deterministic short hash of the config fields that affect the measurement."""
     d = {
         "strategy": cfg.strategy,
-        "scan1_ref_centroid": cfg.scan1_ref_centroid,
         "plane_transform": cfg.plane_transform,
         "crop_min": list(cfg.crop_min),
         "crop_max": list(cfg.crop_max),

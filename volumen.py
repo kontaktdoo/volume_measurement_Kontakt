@@ -23,7 +23,6 @@ from lib.crop import crop_interactive
 from lib.diag_cross import cross_compare
 from lib.merge_marker import merge_marker
 from lib.merge_robot import merge_robot
-from lib.preproc import scan1_centroid
 from lib.matrix import run_matrix
 from lib.report import generate_report
 from lib.plane import (
@@ -69,37 +68,6 @@ def _run_merge(cfg: CalibConfig, run_dir: str, poses_file: str | None = None):
             )
         return merge_robot(run_dir, poses_file=poses_file, **common)
     raise NotImplementedError(f"strategy={cfg.strategy!r}")
-
-
-def _correct_scan1_drift(
-    merged: o3d.geometry.PointCloud,
-    run_dir: str,
-    cfg: CalibConfig,
-) -> o3d.geometry.PointCloud:
-    """Shift the merged cloud so scan 1's centroid matches the setup run's.
-
-    Scan 1 is the ICP reference — if its marker-frame position drifts between
-    runs, the entire merged cloud drifts with it. This correction anchors
-    every run's merged cloud to the same scan-1 position that was saved during
-    setup, so the fixed plane_transform + crop lands in the right place.
-
-    If the config has no saved scan1_ref_centroid (old configs), returns the
-    cloud unchanged.
-    """
-    if cfg.scan1_ref_centroid is None:
-        return merged
-    ref = np.asarray(cfg.scan1_ref_centroid)
-    current = scan1_centroid(run_dir)
-    delta = ref - current
-    mag_mm = float(np.linalg.norm(delta)) * 1000
-    if mag_mm > 0.01:
-        print(
-            f"  [drift correction] scan1 Δ = {delta*1000} mm  "
-            f"(|Δ| = {mag_mm:.3f} mm)",
-            flush=True,
-        )
-    merged.translate(delta)
-    return merged
 
 
 def _apply_plane_crop(
@@ -186,12 +154,6 @@ def cmd_setup(args: argparse.Namespace) -> None:
     # 1. merge
     result = _run_merge(cfg, args.run, poses_file=args.poses)
     merged = result.cloud
-
-    # Save scan 1's centroid as the anchor for drift correction on future runs.
-    ref_c = scan1_centroid(args.run)
-    cfg.scan1_ref_centroid = [float(x) for x in ref_c]
-    print(f"  scan1 reference centroid (m): {cfg.scan1_ref_centroid}")
-
     print(f"\nMerged cloud: {len(merged.points)} points. Close window to continue.")
     display = copy.deepcopy(merged)
     display.normals = o3d.utility.Vector3dVector()
@@ -371,7 +333,7 @@ def cmd_measure(args: argparse.Namespace) -> None:
             return
 
     result = _run_merge(cfg, args.run, poses_file=args.poses)
-    merged = _correct_scan1_drift(result.cloud, args.run, cfg)
+    merged = result.cloud
 
     # Sanity: show the merged AABB so we can tell if it's in the same frame
     # the config was calibrated in.
@@ -479,7 +441,6 @@ def _measure_one(
 
     try:
         result = _run_merge(cfg, run_dir, poses_file=poses_file)
-        result.cloud = _correct_scan1_drift(result.cloud, run_dir, cfg)
     except Exception as e:
         return {
             "volume_mL": float("nan"),
