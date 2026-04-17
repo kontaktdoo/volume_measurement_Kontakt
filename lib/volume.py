@@ -51,7 +51,7 @@ def cluster_largest(
     preview_voxel: float = DBSCAN_PREVIEW_VOXEL,
     eps_auto: bool = False,
     eps_auto_mult: float = 2.0,
-    reattach: bool = True,
+    reattach: bool = False,
     reattach_mult: float = 2.0,
     min_keep_fraction: float = 0.5,
 ) -> o3d.geometry.PointCloud:
