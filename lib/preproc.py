@@ -10,6 +10,22 @@ import open3d as o3d
 MM_TO_M = 1.0 / 1000.0
 
 
+def scan1_centroid(run_dir: str | Path) -> np.ndarray:
+    """Load mark_sc1.ply from a run folder, scale mm→m, return its centroid.
+
+    Used to anchor the merged cloud's position across runs. Scan 1 is the
+    ICP reference — if its marker-frame position drifts between runs, the
+    entire merged cloud drifts with it.
+    """
+    from .io_plys import list_marker_scans
+    files = list_marker_scans(run_dir)
+    pcd = o3d.io.read_point_cloud(str(files[0]))
+    if len(pcd.points) == 0:
+        raise ValueError(f"scan 1 is empty: {files[0]}")
+    pcd.scale(MM_TO_M, center=np.zeros(3))
+    return np.asarray(pcd.points).mean(axis=0)
+
+
 def load_scaled(path: str | Path) -> o3d.geometry.PointCloud:
     pcd = o3d.io.read_point_cloud(str(path))
     if len(pcd.points) == 0:

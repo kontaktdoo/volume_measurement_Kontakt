@@ -42,6 +42,12 @@ class DbscanParams:
 @dataclass
 class CalibConfig:
     strategy: str = "marker"
+    # Centroid of mark_sc1.ply (in meters, marker-plate frame) from the setup
+    # run. During measure/compare, the merged cloud is shifted so that the
+    # current run's scan-1 centroid matches this reference — correcting
+    # per-run marker-detection drift before the fixed plane_transform is
+    # applied. None = disabled (backward-compatible).
+    scan1_ref_centroid: list[float] | None = None
     # 3D points (in the un-transformed merged-cloud frame) picked by the user
     # on the top plane during setup. Saved so a later run can offer to reuse
     # them instead of re-picking.
@@ -67,6 +73,7 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     d = _to_native({
         "strategy": cfg.strategy,
+        "scan1_ref_centroid": cfg.scan1_ref_centroid,
         "plane_points": cfg.plane_points,
         "plane_transform": cfg.plane_transform,
         "crop_min": list(cfg.crop_min),
@@ -82,8 +89,10 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
 def load_config(path: str | Path) -> CalibConfig:
     with open(path) as f:
         d = yaml.safe_load(f)
+    raw_centroid = d.get("scan1_ref_centroid")
     return CalibConfig(
         strategy=d.get("strategy", "marker"),
+        scan1_ref_centroid=list(raw_centroid) if raw_centroid else None,
         plane_points=[list(p) for p in d.get("plane_points", [])],
         plane_transform=d["plane_transform"],
         crop_min=d["crop_min"],
