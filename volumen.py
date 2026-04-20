@@ -31,16 +31,32 @@ from lib.plane import (
     pick_plane_interactive,
     plane_from_points,
 )
+from lib.sections import section_area_key, section_areas
 from lib.tune_gui import tune_dbscan, tune_tilt_and_crop
 from lib.viz import coord_frame, show
 from lib.volume import (
     build_closed_volume_mesh,
+    cavity_qc,
     cluster_largest,
     mad_filter,
+    print_cavity_qc,
     print_volume,
     verify_closed_mesh,
     volume_delaunay,
 )
+
+
+# Warn when the picked plane points diverge from a true plane by more than
+# this RMS (millimetres). ~0.05 mm is about 3× our laser scanner's native
+# p2p spacing — anything tighter is noise-limited; looser means the user
+# clicked on a curve. Thesis p 57 recommends picking at extremities.
+PLANE_RESIDUAL_WARN_MM = 0.05
+
+# Warn when crop_max[2] is within this many mm of the picked plane. The
+# rim region is where noise dominates (thesis §4.2.4, our own open issue in
+# docs/OPEN_ISSUES.md). crop_max[2] = -0.001 (i.e. 1 mm below plane) is our
+# typical good value; anything tighter than 0.3 mm flags.
+PLANE_SAFETY_OFFSET_WARN_MM = 0.3
 
 
 # ----------------------------------------------------------------------- helpers
@@ -260,13 +276,35 @@ def cmd_setup(args: argparse.Namespace) -> None:
 
     if reuse_plane:
         print("[setup] reusing saved plane points (no picker).")
-        T_plane = plane_from_points(saved_plane_points, np.asarray(merged.points))
+        T_plane, plane_residual = plane_from_points(saved_plane_points, np.asarray(merged.points))
         picked_pts = saved_plane_points
     else:
         print("\n--- pick top plane ---")
-        print("Shift+click ≥3 points on the TOP flat surface of the mould, then press Q.")
-        T_plane, picked_pts = pick_plane_interactive(merged)
+        print(
+            "Shift+click 4–6 points at the CORNERS/EXTREMITIES of the top flat face."
+        )
+        print(
+            "AVOID grooves, cooling marks, chamfers, and the cavity rim — they bias"
+        )
+        print("the plane height and therefore the reported volume (thesis p 57).")
+        print("Press Q when done.")
+        T_plane, picked_pts, plane_residual = pick_plane_interactive(merged)
     cfg.plane_points = [list(map(float, p)) for p in picked_pts]
+    cfg.plane_fit_residual_mm = plane_residual * 1000.0
+    print(
+        f"[setup] plane-fit residual (RMS): {cfg.plane_fit_residual_mm:.3f} mm "
+        f"over {len(cfg.plane_points)} points",
+        flush=True,
+    )
+    if cfg.plane_fit_residual_mm > PLANE_RESIDUAL_WARN_MM:
+        print(
+            f"[setup] WARNING: residual {cfg.plane_fit_residual_mm:.3f} mm > "
+            f"{PLANE_RESIDUAL_WARN_MM:.3f} mm threshold. Your plane points are "
+            f"not coplanar enough — you likely clicked across a curved/grooved\n"
+            f"          region. Re-running setup and picking only the FLATTEST "
+            f"corners of the top face should shrink this.",
+            flush=True,
+        )
 
     aligned = copy.deepcopy(merged).transform(T_plane)
     aligned.normals = o3d.utility.Vector3dVector()
@@ -314,6 +352,18 @@ def cmd_setup(args: argparse.Namespace) -> None:
     cropped = aligned_final.crop(o3d.geometry.AxisAlignedBoundingBox(bounds[0], bounds[1]))
     print(f"After crop: {len(cropped.points)} points")
 
+    # Safety offset: how far below the plane does the crop actually start?
+    # crop_max[2] is in metres and should be negative (cavity is at z<0).
+    plane_margin_mm = -1000.0 * float(cfg.crop_max[2])
+    if plane_margin_mm < PLANE_SAFETY_OFFSET_WARN_MM:
+        print(
+            f"[setup] WARNING: crop_max[2] = {cfg.crop_max[2]:+.4f} m leaves only "
+            f"{plane_margin_mm:.2f} mm of safety offset below the picked plane.\n"
+            f"          Rim/chamfer noise will dominate Z variance. Consider "
+            f"tightening crop_max[2] to at most -0.0005 (0.5 mm below plane).",
+            flush=True,
+        )
+
     # 4. DBSCAN tune (live) — isolate the cavity cluster
     print("\n--- tune DBSCAN (cluster isolation) ---")
     seed_eps = prior.dbscan.eps if prior is not None else cfg.dbscan.eps
@@ -349,6 +399,17 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print("\n--- volume ---")
     v = volume_delaunay(largest)
     print_volume(v)
+
+    # 6.5. QC diagnostics + section profile (non-reporting; just show them)
+    qc = cavity_qc(largest, plane_z=0.0)
+    print_cavity_qc(qc)
+    sections = section_areas(largest, cfg.section_z_levels_mm)
+    if sections:
+        print("  Section areas (cavity XY footprint at fixed Z):")
+        for z_mm, area_m2 in sections.items():
+            area_cm2 = area_m2 * 1e4
+            tag = "" if area_m2 > 0 else "  <-- empty (adjust section_z_levels_mm)"
+            print(f"    z={z_mm:+6.1f} mm  area={area_cm2:>7.3f} cm²{tag}")
 
     # 7. closed-volume visualization + sanity check
     # Downsample for the mesh itself — 100k-vertex meshes stall Open3D's viewer
@@ -414,6 +475,16 @@ def cmd_measure(args: argparse.Namespace) -> None:
                 "n_points": cached.get("cluster_pts", 0),
                 "n_triangles": cached.get("n_triangles", 0),
             })
+            cached_qc = cached.get("cavity_qc")
+            if cached_qc:
+                print_cavity_qc(cached_qc)
+            cached_sections = cached.get("section_areas_m2") or {}
+            if cached_sections:
+                print("  Cached section areas (cm²):")
+                for z_str, area_m2 in sorted(
+                    cached_sections.items(), key=lambda kv: -float(kv[0])
+                ):
+                    print(f"    z={float(z_str):+6.1f} mm  area={float(area_m2) * 1e4:>7.3f} cm²")
             print("\n(use --recompute to force a fresh measurement)")
             return
 
@@ -472,6 +543,10 @@ def cmd_measure(args: argparse.Namespace) -> None:
     v = volume_delaunay(largest)
     print_volume(v)
 
+    qc = cavity_qc(largest, plane_z=0.0)
+    print_cavity_qc(qc)
+    sections = section_areas(largest, cfg.section_z_levels_mm)
+
     # Save to cache for future runs.
     saved_to = save_cached_result(
         args.run, cfg,
@@ -484,6 +559,9 @@ def cmd_measure(args: argparse.Namespace) -> None:
             "icp_mean_fitness": result.mean_fitness,
             "icp_mean_rmse": result.mean_rmse,
             "status": "ok",
+            "plane_residual_mm": cfg.plane_fit_residual_mm,
+            "cavity_qc": qc,
+            "section_areas_m2": {str(k): v for k, v in sections.items()},
         },
         config_path=args.config,
     )
@@ -517,6 +595,8 @@ def _measure_one(
     if not recompute:
         cached = load_cached_result(run_dir, cfg)
         if cached is not None:
+            cached_qc = cached.get("cavity_qc", {}) or {}
+            cached_sections = cached.get("section_areas_m2", {}) or {}
             return {
                 "volume_mL": cached.get("volume_mL", float("nan")),
                 "volume_m3": cached.get("volume_m3", float("nan")),
@@ -525,6 +605,9 @@ def _measure_one(
                 "icp_mean_fitness": cached.get("icp_mean_fitness", float("nan")),
                 "icp_mean_rmse": cached.get("icp_mean_rmse", float("nan")),
                 "status": cached.get("status", "ok"),
+                "plane_residual_mm": cached.get("plane_residual_mm", float("nan")),
+                "cavity_qc": cached_qc,
+                "section_areas_m2": cached_sections,
                 "_cache": "hit",
             }
 
@@ -581,6 +664,8 @@ def _measure_one(
         largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
 
     v = volume_delaunay(largest)
+    qc = cavity_qc(largest, plane_z=0.0)
+    sections = section_areas(largest, cfg.section_z_levels_mm)
     row = {
         "volume_mL": v["mL"],
         "volume_m3": v["m3"],
@@ -589,6 +674,9 @@ def _measure_one(
         "icp_mean_fitness": result.mean_fitness,
         "icp_mean_rmse": result.mean_rmse,
         "status": "ok",
+        "plane_residual_mm": cfg.plane_fit_residual_mm,
+        "cavity_qc": qc,
+        "section_areas_m2": {str(k): v2 for k, v2 in sections.items()},
     }
     save_cached_result(run_dir, cfg, row, config_path=config_path)
     return {**row, "_cache": "miss"}
@@ -671,18 +759,61 @@ def cmd_compare(args: argparse.Namespace) -> None:
     # CSV
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    columns = [
+    base_columns = [
         "run", "strategy", "icp",
         "volume_mL", "volume_m3",
         "merged_pts", "cluster_pts",
         "icp_mean_fitness", "icp_mean_rmse",
         "status",
+        "plane_residual_mm",
     ]
+    qc_columns = [
+        "coverage_pct", "max_hole_mm2", "rim_density_per_mm2",
+        "z_p05_mm", "z_p50_mm", "z_p95_mm",
+    ]
+    # Union of z-levels (mm) seen across all rows, sorted descending
+    # (nearest-to-plane first) for consistent column order.
+    seen_z: set[float] = set()
+    for r in rows:
+        for k in (r.get("section_areas_m2") or {}):
+            try:
+                seen_z.add(float(k))
+            except (TypeError, ValueError):
+                pass
+    section_z_sorted = sorted(seen_z, reverse=True)
+    section_cols = [
+        f"section_area_{section_area_key(z)}_mm2" for z in section_z_sorted
+    ]
+    columns = base_columns + qc_columns + section_cols
+
+    def flat_row(r: dict) -> dict:
+        qc = r.get("cavity_qc") or {}
+        sections = r.get("section_areas_m2") or {}
+        out = {c: r.get(c, "") for c in base_columns}
+        for c in qc_columns:
+            out[c] = qc.get(c, "")
+        for z in section_z_sorted:
+            area_m2 = sections.get(str(float(z))) or sections.get(str(int(z)) if float(z).is_integer() else str(z))
+            if area_m2 is None:
+                # Sections dict may have been saved with float keys (old rows
+                # saved in this process) or string keys (cache round-trip).
+                for k, v in sections.items():
+                    try:
+                        if float(k) == float(z):
+                            area_m2 = v
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            out[f"section_area_{section_area_key(z)}_mm2"] = (
+                float(area_m2) * 1e6 if area_m2 is not None else ""
+            )
+        return out
+
     with open(out_path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=columns)
         w.writeheader()
         for row in rows:
-            w.writerow({c: row.get(c, "") for c in columns})
+            w.writerow(flat_row(row))
     print(f"\nWrote {len(rows)} rows → {out_path}")
 
     # Grouped summary
@@ -744,6 +875,7 @@ def cmd_matrix(args: argparse.Namespace) -> None:
         out_csv=args.out,
         strategy=args.strategy,
         icp=args.icp,
+        metric=args.metric,
     )
 
 
@@ -908,6 +1040,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Filter to one strategy (default: use all rows)")
     mx.add_argument("--icp", choices=["on", "off"],
                    help="Filter to one icp mode (default: use all rows)")
+    mx.add_argument(
+        "--metric", default="volume",
+        help=(
+            "What to tabulate. 'volume' (default) uses volume_mL. "
+            "'section-<z_mm>' uses the cavity cross-section area at z=<z_mm> "
+            "mm, e.g. 'section--5' for z=-5 mm. Requires a CSV with section "
+            "columns (produced by compare on cache-schema >= 2)."
+        ),
+    )
     mx.set_defaults(func=cmd_matrix)
 
     # diagnose — cross-run scan-by-scan comparison
