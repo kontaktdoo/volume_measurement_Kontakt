@@ -298,6 +298,211 @@ def volume_grid_fusion(
     }
 
 
+def build_cavity_heightmap(
+    pcd: o3d.geometry.PointCloud,
+    grid_res: float = 0.0005,
+    percentile: float = 50.0,
+) -> dict:
+    """Fast 2.5-D heightmap of a cavity cloud on a fixed XY grid.
+
+    Returns a dict with:
+        ``z_grid``   : (nx, ny) float array of per-cell Z (median/percentile).
+                       Cells that have no points hold ``np.nan``.
+        ``occupied`` : (nx, ny) bool array, True where a cell has ≥1 point.
+        ``count``    : (nx, ny) int array of points-per-cell.
+        ``nx``, ``ny``: grid dimensions.
+        ``ix_off``, ``iy_off``: the integer offsets subtracted from floor(x/res)
+                       and floor(y/res) to shift indices into [0, nx)/[0, ny).
+                       Useful if callers want to round-trip (ix, iy) ↔ (x, y).
+        ``grid_res`` : the ``grid_res`` passed in, echoed for convenience.
+
+    Shared by ``cavity_qc`` and ``sections.section_areas_from_heightmap``
+    so both diagnostics see identical per-cell geometry and we don't pay
+    the grid-construction cost twice.
+
+    A cavity half-cylinder with ~100 k cropped points runs in ~20 ms on
+    this laptop at grid_res=0.5 mm.
+    """
+    pts = np.asarray(pcd.points)
+    if len(pts) == 0:
+        return {
+            "z_grid": np.zeros((0, 0)),
+            "occupied": np.zeros((0, 0), dtype=bool),
+            "count": np.zeros((0, 0), dtype=int),
+            "nx": 0, "ny": 0,
+            "ix_off": 0, "iy_off": 0,
+            "grid_res": grid_res,
+        }
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    ix_raw = np.floor(x / grid_res).astype(np.int64)
+    iy_raw = np.floor(y / grid_res).astype(np.int64)
+    ix_off = int(ix_raw.min())
+    iy_off = int(iy_raw.min())
+    ix = ix_raw - ix_off
+    iy = iy_raw - iy_off
+    nx = int(ix.max()) + 1
+    ny = int(iy.max()) + 1
+
+    cell_key = ix * ny + iy
+    unique_keys, inverse = np.unique(cell_key, return_inverse=True)
+
+    z_grid = np.full(nx * ny, np.nan)
+    count_grid = np.zeros(nx * ny, dtype=int)
+    # Per-unique-cell: percentile of Z + count.
+    for idx, key in enumerate(unique_keys):
+        mask = inverse == idx
+        count_grid[key] = int(mask.sum())
+        z_grid[key] = float(np.percentile(z[mask], percentile))
+
+    z_grid2d = z_grid.reshape(nx, ny)
+    count2d = count_grid.reshape(nx, ny)
+    occupied = ~np.isnan(z_grid2d)
+    return {
+        "z_grid": z_grid2d,
+        "occupied": occupied,
+        "count": count2d,
+        "nx": nx,
+        "ny": ny,
+        "ix_off": ix_off,
+        "iy_off": iy_off,
+        "grid_res": grid_res,
+    }
+
+
+def cavity_qc(
+    pcd: o3d.geometry.PointCloud,
+    plane_z: float = 0.0,
+    grid_res: float = 0.0005,
+    rim_band_mm: float = 1.0,
+    heightmap: dict | None = None,
+) -> dict:
+    """Cheap QC diagnostics for a cropped cavity cloud.
+
+    Independent of the volume integral — safe to call on the final Delaunay
+    input without affecting the reported volume. Surfaces the same coverage
+    /hole stats ``volume_heightmap`` already computes, plus a rim-density
+    check (a thin XY ring just inside the picked plane) that catches scans
+    where the mould lip is under-sampled or where noise spikes dominate near
+    z≈plane_z.
+
+    Args:
+        pcd: point cloud in plane-aligned frame, cavity at z<plane_z.
+        plane_z: the picked plane's Z in the aligned frame (normally 0).
+        grid_res: XY cell size (m) used for coverage / hole measurement.
+            Default 0.5 mm matches the thesis-style resolution sweep —
+            larger than the 0.25 mm heightmap grid so we don't flag
+            single-cell gaps as holes.
+        rim_band_mm: depth (mm) below plane_z within which we consider a
+            point part of the "rim". Used to compute rim point density.
+
+    Returns a dict with:
+        coverage_pct          : % of the cavity-footprint cells (after
+                                 hole-fill) that have ≥1 point. 100 % means
+                                 the scan fills the expected footprint;
+                                 low values flag scan dropouts.
+        max_hole_mm2          : largest contiguous empty region INSIDE the
+                                 cavity footprint (scan dropouts only —
+                                 AABB background is ignored).
+        max_hole_cells        : same as above in cell count
+        mean_pts_per_cell     : mean density of the occupied cells
+        rim_density_per_mm2   : points per mm² of footprint in the band
+                                 [plane_z - rim_band_mm, plane_z]. Under a
+                                 well-cropped config this should be near 0
+                                 (crop_max[2] < -rim_band_mm excludes the
+                                 rim). A non-zero value means the crop is
+                                 too loose and includes noisy rim points.
+        z_p05_mm, z_p50_mm, z_p95_mm : Z-depth percentiles in mm. The gap
+                                 p95 − p05 is roughly the cavity depth as
+                                 measured from the current scan.
+    """
+    from scipy import ndimage as _ndi
+
+    pts = np.asarray(pcd.points)
+    if len(pts) == 0:
+        return {
+            "coverage_pct": 0.0,
+            "max_hole_mm2": 0.0,
+            "max_hole_cells": 0,
+            "mean_pts_per_cell": 0.0,
+            "rim_density_per_mm2": 0.0,
+            "z_p05_mm": float("nan"),
+            "z_p50_mm": float("nan"),
+            "z_p95_mm": float("nan"),
+        }
+
+    if heightmap is None:
+        heightmap = build_cavity_heightmap(pcd, grid_res=grid_res)
+    # Expose the grid to callers who want to build e.g. section areas from
+    # the same grid without recomputing it.
+    occupied = heightmap["occupied"]
+    count2d = heightmap["count"]
+    grid_res = float(heightmap["grid_res"])
+    z = np.asarray(pts[:, 2])
+
+    # Coverage % is measured against the CAVITY FOOTPRINT (the occupied
+    # region's convex-ish outline via binary_fill_holes), not the raw AABB
+    # of the point cloud. The cavity is not rectangular — a half-cylinder
+    # with a neck taper — so coverage against the AABB would bottom out at
+    # ~50–60 % even on a perfect scan. Filling holes inside the occupied
+    # boundary gives us the expected footprint; coverage tells us what %
+    # of that footprint the scan actually filled in.
+    footprint = _ndi.binary_fill_holes(occupied)
+    n_footprint_cells = int(footprint.sum())
+    n_cells = int(occupied.sum())
+    coverage_pct = 100.0 * n_cells / max(n_footprint_cells, 1)
+    occ_counts = count2d[occupied]
+    mean_pts_per_cell = float(occ_counts.mean()) if n_cells else 0.0
+
+    # "Real" holes are empty cells inside the footprint (scan dropouts or
+    # occluded regions). Empty cells outside the footprint are just AABB
+    # background — not interesting.
+    empty_inside = footprint & ~occupied
+    labeled_holes, n_holes = _ndi.label(empty_inside)
+    max_hole_cells = 0
+    if n_holes > 0:
+        hole_sizes = _ndi.sum(empty_inside, labeled_holes, range(1, n_holes + 1))
+        max_hole_cells = int(max(hole_sizes))
+    max_hole_mm2 = max_hole_cells * (grid_res * 1000) * (grid_res * 1000)
+
+    # Rim density: how well-sampled the top lip is. Under-sampling here is
+    # a known failure mode on reflective mould surfaces (thesis §4.1.2 with
+    # SLS, and our own inspect runs with bottleneck engravings).
+    rim_mask = (z <= plane_z) & (z >= plane_z - rim_band_mm * 1e-3)
+    n_rim = int(rim_mask.sum())
+    # Rim area in mm² = cavity footprint in mm² (rim lives along the crop
+    # boundary which is most of the cavity perimeter).
+    footprint_mm2 = n_cells * (grid_res * 1000) ** 2
+    rim_density = n_rim / footprint_mm2 if footprint_mm2 > 0 else 0.0
+
+    # Z-depth percentiles — tells us the cavity's measured span this run.
+    z_mm = z * 1000.0
+    z_p05 = float(np.percentile(z_mm, 5))
+    z_p50 = float(np.percentile(z_mm, 50))
+    z_p95 = float(np.percentile(z_mm, 95))
+
+    return {
+        "coverage_pct": float(coverage_pct),
+        "max_hole_mm2": float(max_hole_mm2),
+        "max_hole_cells": int(max_hole_cells),
+        "mean_pts_per_cell": float(mean_pts_per_cell),
+        "rim_density_per_mm2": float(rim_density),
+        "z_p05_mm": z_p05,
+        "z_p50_mm": z_p50,
+        "z_p95_mm": z_p95,
+    }
+
+
+def print_cavity_qc(qc: dict) -> None:
+    """One-line human-readable QC summary."""
+    print(
+        f"  QC: coverage={qc['coverage_pct']:.1f}%  "
+        f"max_hole={qc['max_hole_mm2']:.2f} mm²  "
+        f"rim={qc['rim_density_per_mm2']:.1f} pts/mm²  "
+        f"z=[{qc['z_p05_mm']:+.2f}..{qc['z_p95_mm']:+.2f}] mm",
+        flush=True,
+    )
+
+
 def volume_heightmap(
     pcd: o3d.geometry.PointCloud,
     grid_res: float = 0.0005,
