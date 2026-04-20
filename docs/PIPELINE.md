@@ -137,3 +137,31 @@ uv run python volumen.py matrix --csv results/compare.csv
 # PDF report
 uv run python volumen.py report --csv results/compare.csv --out docs/report.pdf
 ```
+
+## Diagnostics (cache schema v2, added 2026-04-20)
+
+Every `measure` / `compare` now also records and reports:
+
+- **Plane-fit residual** (mm) — RMS distance of the saved `plane_points` from
+  their fitted plane. Low (<0.05 mm) = user picked truly flat extremities.
+  High = points clicked across a curved/grooved region; volume is biased.
+  Setup prints a warning above the threshold.
+- **Cavity QC**: coverage %, max empty hole (mm²), rim-point density
+  (pts/mm² in the 1 mm ring below the picked plane), Z-depth percentiles.
+  Surfaces the numbers that were previously computed only when the
+  (unused) heightmap path was invoked.
+- **Section areas**: XY footprint area of the cavity at fixed Z levels
+  (default −2/−5/−10/−15/−20 mm). Override via `section_z_levels_mm` in
+  the YAML. Exposed as `section_area_zN_mm2` columns in the compare CSV
+  and as a line-chart page in the PDF report. Lets you see *where* along
+  the cavity depth a volume difference actually lives — the thesis's
+  ring-gauge-at-height idea applied to mould halves.
+
+## Crop safety offset
+
+`crop_max[2]` should stay **at least 0.3–0.5 mm below the picked plane**
+(i.e. `crop_max[2] ≤ -0.0005`). Tighter crops include rim/chamfer points
+where scanner noise and parting-line transitions dominate Z variance.
+Setup prints a warning if the tuned crop leaves less than 0.3 mm of
+safety offset. See `docs/OPEN_ISSUES.md` for the empirical evidence
+(tight-crop config with 28 % of cavity → 10× worse std).
