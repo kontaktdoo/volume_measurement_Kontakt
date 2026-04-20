@@ -22,7 +22,11 @@ from .config import CalibConfig
 
 
 CACHE_DIR_NAME = ".volumen_cache"
-CACHE_SCHEMA_VERSION = 1
+# v2 (2026-04-20): payload now carries cavity-QC diagnostics (coverage_pct,
+# max_hole_mm2, rim_density_per_mm2, z percentiles), plane-fit residual, and
+# cross-section areas. v1 caches are force-recomputed on first access (see
+# load_cached_result).
+CACHE_SCHEMA_VERSION = 2
 
 
 def _cfg_signature(cfg: CalibConfig) -> str:

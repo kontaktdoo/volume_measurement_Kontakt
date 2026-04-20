@@ -62,6 +62,13 @@ class VolumeParams:
     min_pts_per_cell: int = 1
 
 
+# Default cavity-section levels (metres, negative = below plane) for the
+# per-run cross-section area diagnostic. Picked to cover most bottle mould
+# cavities (typical depth 20–40 mm). Override per-config via
+# ``section_z_levels_mm`` if the mould is shallower or deeper.
+DEFAULT_SECTION_Z_LEVELS_MM: list[float] = [-2.0, -5.0, -10.0, -15.0, -20.0]
+
+
 @dataclass
 class CalibConfig:
     strategy: str = "marker"
@@ -71,12 +78,23 @@ class CalibConfig:
     # them instead of re-picking.
     plane_points: list[list[float]] = field(default_factory=list)
     plane_transform: list[list[float]] = field(default_factory=lambda: np.eye(4).tolist())
+    # RMS distance (mm) of the saved plane_points from the plane they define.
+    # Low (<~0.05 mm) = user picked truly flat extremities. High = user picked
+    # across a curved/grooved region; plane-to-cavity Z bias is likely.
+    # None means the residual was not recorded (older configs).
+    plane_fit_residual_mm: float | None = None
     crop_min: list[float] = field(default_factory=lambda: [-1.0, -1.0, -1.0])
     crop_max: list[float] = field(default_factory=lambda: [1.0, 1.0, 1.0])
     skip_scans: list[int] = field(default_factory=list)
     icp: IcpParams = field(default_factory=IcpParams)
     dbscan: DbscanParams = field(default_factory=DbscanParams)
     volume: VolumeParams = field(default_factory=VolumeParams)
+    # Z-levels (millimetres, negative = below plane) at which we compute
+    # cavity cross-section areas as a per-run diagnostic. Not used by the
+    # volume integral itself; purely a shape-stability QC metric.
+    section_z_levels_mm: list[float] = field(
+        default_factory=lambda: list(DEFAULT_SECTION_Z_LEVELS_MM)
+    )
 
     @property
     def plane_T(self) -> np.ndarray:
@@ -95,12 +113,14 @@ def save_config(path: str | Path, cfg: CalibConfig) -> None:
         "scan1_ref_centroid": cfg.scan1_ref_centroid,
         "plane_points": cfg.plane_points,
         "plane_transform": cfg.plane_transform,
+        "plane_fit_residual_mm": cfg.plane_fit_residual_mm,
         "crop_min": list(cfg.crop_min),
         "crop_max": list(cfg.crop_max),
         "skip_scans": list(cfg.skip_scans),
         "icp": asdict(cfg.icp),
         "dbscan": asdict(cfg.dbscan),
         "volume": asdict(cfg.volume),
+        "section_z_levels_mm": list(cfg.section_z_levels_mm),
     })
     with open(p, "w") as f:
         yaml.safe_dump(d, f, sort_keys=False, default_flow_style=False)
@@ -110,15 +130,25 @@ def load_config(path: str | Path) -> CalibConfig:
     with open(path) as f:
         d = yaml.safe_load(f)
     raw_centroid = d.get("scan1_ref_centroid")
+    raw_residual = d.get("plane_fit_residual_mm")
+    raw_sections = d.get("section_z_levels_mm")
     return CalibConfig(
         strategy=d.get("strategy", "marker"),
         scan1_ref_centroid=list(raw_centroid) if raw_centroid else None,
         plane_points=[list(p) for p in d.get("plane_points", [])],
         plane_transform=d["plane_transform"],
+        plane_fit_residual_mm=(
+            float(raw_residual) if raw_residual is not None else None
+        ),
         crop_min=d["crop_min"],
         crop_max=d["crop_max"],
         skip_scans=list(d.get("skip_scans", [])),
         icp=IcpParams(**d.get("icp", {})),
         dbscan=DbscanParams(**d.get("dbscan", {})),
         volume=VolumeParams(**d.get("volume", {})),
+        section_z_levels_mm=(
+            [float(z) for z in raw_sections]
+            if raw_sections is not None
+            else list(DEFAULT_SECTION_Z_LEVELS_MM)
+        ),
     )
