@@ -34,6 +34,14 @@ class Row:
     icp_mean_fitness: float
     icp_mean_rmse: float
     status: str
+    # QC fields (populated when the CSV was produced by compare on cache
+    # schema >= 2). NaN / absent otherwise — handled gracefully below.
+    plane_residual_mm: float = float("nan")
+    coverage_pct: float = float("nan")
+    max_hole_mm2: float = float("nan")
+    rim_density_per_mm2: float = float("nan")
+    # Section areas keyed by z-level in mm. Empty dict if CSV predates v2.
+    section_areas_mm2: dict[float, float] = None  # type: ignore[assignment]
 
 
 def _parse_float(s: str) -> float:
@@ -56,6 +64,19 @@ def load_rows(csv_path: str | Path) -> list[Row]:
     out: list[Row] = []
     with open(csv_path, newline="") as f:
         for raw in csv.DictReader(f):
+            # Collect any section_area_zN_mm2 columns that happen to be present.
+            sections: dict[float, float] = {}
+            for k, v in raw.items():
+                if not (k and k.startswith("section_area_z") and k.endswith("_mm2")):
+                    continue
+                mid = k[len("section_area_z"):-len("_mm2")]
+                try:
+                    z_val = float(mid)
+                except ValueError:
+                    continue
+                area = _parse_float(v)
+                if np.isfinite(area):
+                    sections[z_val] = area
             out.append(Row(
                 run=raw["run"],
                 strategy=raw["strategy"],
@@ -66,6 +87,11 @@ def load_rows(csv_path: str | Path) -> list[Row]:
                 icp_mean_fitness=_parse_float(raw.get("icp_mean_fitness", "")),
                 icp_mean_rmse=_parse_float(raw.get("icp_mean_rmse", "")),
                 status=raw.get("status", ""),
+                plane_residual_mm=_parse_float(raw.get("plane_residual_mm", "")),
+                coverage_pct=_parse_float(raw.get("coverage_pct", "")),
+                max_hole_mm2=_parse_float(raw.get("max_hole_mm2", "")),
+                rim_density_per_mm2=_parse_float(raw.get("rim_density_per_mm2", "")),
+                section_areas_mm2=sections,
             ))
     return out
 
@@ -430,8 +456,10 @@ def _page_detail_table(pdf: PdfPages, rows: list[Row]) -> None:
 
     columns = [
         "run", "strategy", "icp",
-        "volume (mL)", "merged pts", "cluster pts",
-        "fitness", "rmse (mm)", "status",
+        "volume (mL)", "cluster pts",
+        "fitness", "rmse (mm)",
+        "plane res (mm)", "coverage %", "max hole (mm²)",
+        "status",
     ]
     cell_data = []
     row_colors = []
@@ -441,10 +469,12 @@ def _page_detail_table(pdf: PdfPages, rows: list[Row]) -> None:
             r.strategy,
             r.icp,
             f"{r.volume_mL:.4f}" if np.isfinite(r.volume_mL) else "—",
-            f"{r.merged_pts:,}",
             f"{r.cluster_pts:,}",
             f"{r.icp_mean_fitness:.3f}" if np.isfinite(r.icp_mean_fitness) else "—",
             f"{r.icp_mean_rmse*1000:.3f}" if np.isfinite(r.icp_mean_rmse) else "—",
+            f"{r.plane_residual_mm:.3f}" if np.isfinite(r.plane_residual_mm) else "—",
+            f"{r.coverage_pct:.1f}" if np.isfinite(r.coverage_pct) else "—",
+            f"{r.max_hole_mm2:.2f}" if np.isfinite(r.max_hole_mm2) else "—",
             r.status,
         ])
         c = _variant_color(r.strategy, r.icp)
@@ -467,6 +497,100 @@ def _page_detail_table(pdf: PdfPages, rows: list[Row]) -> None:
         cell = tbl[0, j]
         cell.set_text_props(fontweight="bold", color="white")
         cell.set_facecolor("#424242")
+
+    pdf.savefig(fig, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _page_section_profile(pdf: PdfPages, rows: list[Row]) -> None:
+    """One line per run: cavity cross-section area vs depth.
+
+    A stable, superimposable bundle of lines = repeatability. A fan-out at
+    a specific depth flags where run-to-run Z noise lives. If all rows'
+    section_areas_mm2 are empty (pre-v2 CSV), skip silently.
+    """
+    # Pool all z-levels seen across rows; skip if none.
+    all_z: set[float] = set()
+    for r in rows:
+        if r.section_areas_mm2:
+            all_z.update(r.section_areas_mm2.keys())
+    if not all_z:
+        return
+
+    fig = plt.figure(figsize=(11.7, 8.3))
+    fig.suptitle(
+        "Cavity cross-section area vs depth  (per run)",
+        fontsize=14, fontweight="bold", y=0.96,
+    )
+
+    ax = fig.add_axes([0.10, 0.18, 0.62, 0.68])
+
+    z_sorted = sorted(all_z)  # shallow → deep on x-axis
+    # Group by variant so colours stay consistent with the bar chart.
+    variants = sorted({(r.strategy, r.icp) for r in rows})
+
+    for (strategy, icp) in variants:
+        color = _variant_color(strategy, icp)
+        variant_rows = [
+            r for r in rows
+            if r.strategy == strategy and r.icp == icp
+            and r.status == "ok" and r.section_areas_mm2
+        ]
+        if not variant_rows:
+            continue
+        # sort by numeric run index for a tidy legend
+        def _sk(r: Row) -> tuple[int, str]:
+            stem = r.run.lstrip("run")
+            try:
+                return (int(stem), r.run)
+            except ValueError:
+                return (10**9, r.run)
+
+        variant_rows.sort(key=_sk)
+        for r in variant_rows:
+            ys = [r.section_areas_mm2.get(z, np.nan) for z in z_sorted]
+            # convert mm² -> cm² for readability
+            ys_cm2 = [y / 100.0 if np.isfinite(y) else np.nan for y in ys]
+            ax.plot(
+                z_sorted, ys_cm2,
+                marker="o", markersize=3, linewidth=0.9,
+                color=color, alpha=0.75,
+                label=f"{r.run} ({_variant_label(strategy, icp)})",
+            )
+
+    ax.set_xlabel("z (mm, negative = below picked plane)", fontsize=11)
+    ax.set_ylabel("cavity cross-section area (cm²)", fontsize=11)
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.invert_xaxis()  # shallow on the left
+
+    # Compact per-level stats on the right
+    stats_ax = fig.add_axes([0.74, 0.18, 0.22, 0.68])
+    stats_ax.axis("off")
+    stats_ax.text(0, 1.0, "Per-level spread", fontsize=11, fontweight="bold", va="top")
+    lines: list[str] = []
+    for z in z_sorted:
+        vals_m = [r.section_areas_mm2.get(z) for r in rows
+                  if r.status == "ok" and r.section_areas_mm2 and z in r.section_areas_mm2]
+        vals = np.array([v for v in vals_m if v is not None and np.isfinite(v)])
+        if vals.size < 2:
+            continue
+        spread = float(vals.max() - vals.min()) / 100.0
+        mean = float(vals.mean()) / 100.0
+        rel = 100.0 * spread / mean if mean else 0.0
+        lines.append(f"  z={z:+6.1f}  Δ={spread:6.3f} cm²  ({rel:5.2f}%)")
+    stats_ax.text(
+        0, 0.94, "\n".join(lines) if lines else "(not enough rows)",
+        fontsize=9, family="monospace", va="top",
+    )
+
+    # Legend beneath plot
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, -0.22),
+        ncol=4,
+        fontsize=7,
+        frameon=False,
+    )
 
     pdf.savefig(fig, bbox_inches="tight")
     plt.close(fig)
@@ -505,6 +629,7 @@ def generate_report(
         _page_summary_table(pdf, stats)
         _page_bar_chart(pdf, rows)
         _page_diff_matrix(pdf, rows)
+        _page_section_profile(pdf, rows)
         _page_detail_table(pdf, rows)
 
         # PDF metadata
