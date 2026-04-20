@@ -8,8 +8,17 @@ import open3d as o3d
 from scipy.spatial.transform import Rotation as R
 
 
-def fit_plane(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """SVD plane fit. Returns (normal_unit, centroid)."""
+def fit_plane(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """SVD plane fit. Returns (normal_unit, centroid, residual_rms_m).
+
+    ``residual_rms_m`` is the RMS signed distance of the input points to the
+    fitted plane in metres. A high value means the user clicked points that
+    are not actually coplanar — typical failure: clicking inside a curved or
+    grooved region of the top face instead of at the corners. Thesis p57
+    explicitly calls out that the top face has slight curvature and that
+    picking across the full region biases the plane height and therefore the
+    volume. We surface the residual so the operator can see it and re-pick.
+    """
     if points.shape[0] < 3:
         raise ValueError("Need at least 3 points to fit a plane")
     centroid = points.mean(axis=0)
@@ -17,7 +26,10 @@ def fit_plane(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     _, _, vh = np.linalg.svd(centered, full_matrices=False)
     normal = vh[-1]
     normal /= np.linalg.norm(normal)
-    return normal, centroid
+    # Signed distances of the picked points from the fitted plane
+    dists = centered @ normal
+    residual_rms = float(np.sqrt(float(np.mean(dists * dists))))
+    return normal, centroid, residual_rms
 
 
 def align_normal_to_z(
@@ -58,7 +70,10 @@ def align_normal_to_z(
 
 def pick_points_interactive(
     pcd: o3d.geometry.PointCloud,
-    window_name: str = "Shift+click ≥3 points on the TOP plane, then press Q to close",
+    window_name: str = (
+        "Shift+click 4–6 points at the CORNERS/EXTREMITIES of the top flat face. "
+        "AVOID grooves, cooling marks, chamfers, and the cavity rim. Press Q when done."
+    ),
 ) -> list[int]:
     vis = o3d.visualization.VisualizerWithEditing()
     vis.create_window(window_name=window_name, width=1280, height=800)
@@ -71,34 +86,39 @@ def pick_points_interactive(
 
 def pick_plane_interactive(
     pcd: o3d.geometry.PointCloud,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, float]:
     """Interactive plane picking.
 
-    Returns (T, picked_points) where T is a 4x4 transform aligning the clicked
-    plane with z=0 and sending its normal to +ẑ, and picked_points is an (N,3)
-    array of the actual XYZ coordinates the user clicked (useful for saving).
+    Returns (T, picked_points, residual_rms_m). T is a 4x4 transform aligning
+    the clicked plane with z=0 and sending its normal to +ẑ. picked_points is
+    an (N,3) array of the XYZ coordinates the user clicked. residual_rms_m is
+    the RMS distance of those points from the fitted plane — low = flat pick,
+    high = user clicked on a curved / grooved region.
     """
     picked = pick_points_interactive(pcd)
     if len(picked) < 3:
         raise RuntimeError(f"Only {len(picked)} points picked; need ≥3")
     pts = np.asarray(pcd.points)[picked]
-    normal, centroid = fit_plane(pts)
+    normal, centroid, residual = fit_plane(pts)
     T = align_normal_to_z(normal, centroid, np.asarray(pcd.points))
-    return T, pts.copy()
+    return T, pts.copy(), residual
 
 
 def plane_from_points(
     points: np.ndarray,
     all_cloud_points: np.ndarray | None = None,
-) -> np.ndarray:
-    """Fit a plane to the given XYZ points and return the 4x4 transform that
-    aligns the plane with z=0 (normal → +ẑ). Non-interactive — useful for
-    replaying a saved setup's plane_points without re-picking."""
+) -> tuple[np.ndarray, float]:
+    """Fit a plane to the given XYZ points and return (T, residual_rms_m).
+
+    ``T`` is the 4x4 transform that aligns the plane with z=0 (normal → +ẑ).
+    Non-interactive — useful for replaying a saved setup's plane_points
+    without re-picking.
+    """
     pts = np.asarray(points, dtype=float)
     if pts.shape[0] < 3:
         raise ValueError(f"Need ≥3 points to fit a plane, got {pts.shape[0]}")
-    normal, centroid = fit_plane(pts)
-    return align_normal_to_z(normal, centroid, all_cloud_points)
+    normal, centroid, residual = fit_plane(pts)
+    return align_normal_to_z(normal, centroid, all_cloud_points), residual
 
 
 def _tilt_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
