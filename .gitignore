@@ -9,3 +9,13 @@ results/
 .mypy_cache/
 *.egg-info/
 .DS_Store
+
+# Open3D interactive-viewer auto-save files
+ScreenCapture_*.png
+ScreenCamera_*.json
+RenderOption_*.json
+DepthCapture_*.png
+DepthCamera_*.json
+
+# Throwaway experiment scripts, diagnostic plots, tuning configs
+tmp/
