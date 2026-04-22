@@ -298,6 +298,218 @@ def volume_grid_fusion(
     }
 
 
+def reference_filter(
+    pcd: o3d.geometry.PointCloud,
+    reference_pcd: o3d.geometry.PointCloud,
+    tol: float = 0.002,
+    icp_align: bool = True,
+    icp_threshold: float = 0.005,
+    icp_max_iter: int = 200,
+    verbose: bool = True,
+) -> o3d.geometry.PointCloud:
+    """Reject points whose distance to the nearest reference point exceeds ``tol``.
+
+    If ``icp_align`` is True, runs a point-to-plane ICP between the input
+    cloud and the reference first, then applies the transform to the input
+    before the distance check. This handles residual drift between sessions
+    (e.g. marker-plate moved by ~10–20 mm between runs_5 and runs_8).
+
+    A reference cavity captures the "what the cavity looks like" template.
+    Points from a new run that match the template survive; multipath ghosts
+    and bridged artifacts that bear no resemblance to the template get cut.
+    Sub-mm features like papers or shallow dents survive because they sit
+    within ``tol`` of the reference surface.
+
+    O(n log m) where m = #reference points (cKDTree single-NN query).
+
+    Args:
+        pcd: cropped cavity cloud (in plane-aligned frame).
+        reference_pcd: reference cavity cloud (in plane-aligned frame).
+        tol: maximum allowed distance (m) from a point to the nearest
+            reference point. 2 mm typical.
+        icp_align: whether to ICP-refine alignment before filtering.
+        icp_threshold: ICP correspondence threshold (m). 5 mm is safe
+            for cases with sub-cm residual drift.
+
+    Returns:
+        the input cloud, filtered — ALWAYS in its original frame.
+        When ``icp_align=True`` the ICP transform is used only to compute
+        distances to the reference; it is never applied to the cloud.
+        This preserves the pipeline's plane-at-z=0 assumption, which the
+        volume integral relies on.
+    """
+    import copy as _copy
+    from scipy.spatial import cKDTree as _cKDTree
+
+    pts = np.asarray(pcd.points)
+    n = len(pts)
+    if n == 0 or len(reference_pcd.points) == 0:
+        return pcd
+
+    if icp_align:
+        src = _copy.deepcopy(pcd)
+        tgt = _copy.deepcopy(reference_pcd)
+        if not src.has_normals():
+            src.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(radius=0.005, max_nn=30)
+            )
+        if not tgt.has_normals():
+            tgt.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(radius=0.005, max_nn=30)
+            )
+        reg = o3d.pipelines.registration.registration_icp(
+            src, tgt, icp_threshold, np.eye(4),
+            o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+            o3d.pipelines.registration.ICPConvergenceCriteria(
+                max_iteration=icp_max_iter
+            ),
+        )
+        T = reg.transformation
+        # Compute "what these points would be after ICP alignment" for the
+        # distance check only — never actually transform the cloud.
+        pts_for_distance = (T[:3, :3] @ pts.T).T + T[:3, 3]
+        if verbose:
+            print(
+                f"  [reference-filter] ICP fitness={reg.fitness:.3f}  "
+                f"rmse={reg.inlier_rmse*1000:.3f}mm  "
+                f"|t|={float(np.linalg.norm(T[:3, 3]))*1000:.2f}mm  "
+                f"(used for correspondence only — cloud NOT moved)",
+                flush=True,
+            )
+    else:
+        pts_for_distance = pts
+
+    ref_pts = np.asarray(reference_pcd.points)
+    tree = _cKDTree(ref_pts)
+    distances, _ = tree.query(pts_for_distance, k=1)
+    keep = distances <= tol
+    n_keep = int(keep.sum())
+    removed = n - n_keep
+    if verbose and removed > 0:
+        print(
+            f"  [reference-filter @ tol={tol*1000:.1f}mm] removed {removed:,} "
+            f"points farther from reference ({100*removed/n:.1f}%), "
+            f"kept {n_keep:,}",
+            flush=True,
+        )
+    return pcd.select_by_index(np.where(keep)[0].tolist())
+
+
+def cell_median_reject(
+    pcd: o3d.geometry.PointCloud,
+    grid_res: float = 0.001,
+    tol: float = 0.002,
+    verbose: bool = True,
+) -> o3d.geometry.PointCloud:
+    """Reject points whose Z deviates more than ``tol`` from their cell's median Z.
+
+    For each XY cell of size ``grid_res``, compute the median Z of all
+    points in that cell. Any point whose Z is further than ``tol`` from
+    that median is discarded (it's either a multipath ghost below the
+    surface or a scanner spike above). Everything within ``tol`` of the
+    local median is the "real" surface — including legitimate small
+    features like a 0.5 mm paper or a shallow dent, as long as ``tol``
+    is larger than the feature height.
+
+    On a 24-scan merge, each 1 mm cell averages ~12 points → the median
+    is rock-solid, so this is robust to quite significant noise.
+
+    O(n log n). Does not modify the input.
+
+    Args:
+        grid_res: XY cell size (m). 1 mm default matches the preprocess
+            voxel, so each cell has several independent scan samples.
+        tol: |z − median_z| threshold (m). 2 mm keeps sub-mm paper /
+            dent features while killing multipath ghosts and spikes.
+    """
+    pts = np.asarray(pcd.points)
+    n = len(pts)
+    if n == 0:
+        return pcd
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    ix = np.floor(x / grid_res).astype(np.int64)
+    iy = np.floor(y / grid_res).astype(np.int64)
+    ix -= ix.min()
+    iy -= iy.min()
+    ny = int(iy.max()) + 1
+    cell_key = ix * ny + iy
+
+    # Group points by cell. lexsort((z, cell_key)) sorts primarily by
+    # cell_key and secondarily by z — within each cell the z values
+    # become contiguous and ordered.
+    order = np.lexsort((z, cell_key))
+    sorted_keys = cell_key[order]
+    sorted_z = z[order]
+    # Group boundaries: indices where cell_key changes.
+    group_starts = np.r_[0, np.where(np.diff(sorted_keys) != 0)[0] + 1, n]
+    n_groups = len(group_starts) - 1
+
+    # Per-group median (O(group_size) per group, total O(n))
+    medians = np.empty(n_groups)
+    for i in range(n_groups):
+        medians[i] = np.median(sorted_z[group_starts[i]:group_starts[i + 1]])
+
+    # Broadcast each point's cell median back to its original position
+    median_per_point_sorted = np.repeat(medians, np.diff(group_starts))
+    inverse_order = np.empty(n, dtype=np.int64)
+    inverse_order[order] = np.arange(n)
+    median_per_point = median_per_point_sorted[inverse_order]
+
+    keep = np.abs(z - median_per_point) <= tol
+    n_keep = int(keep.sum())
+    removed = n - n_keep
+    if verbose and removed > 0:
+        print(
+            f"  [cell-median-reject @ {grid_res*1000:.1f}mm grid, "
+            f"tol={tol*1000:.2f}mm] removed {removed:,} outliers "
+            f"({100*removed/n:.1f}%), kept {n_keep:,}",
+            flush=True,
+        )
+    return pcd.select_by_index(np.where(keep)[0].tolist())
+
+
+def keep_topmost_per_cell(
+    pcd: o3d.geometry.PointCloud,
+    grid_res: float = 0.0005,
+    verbose: bool = True,
+) -> o3d.geometry.PointCloud:
+    """For each XY grid cell, keep only the single point with the largest Z.
+
+    Assumes the cloud is in the plane-aligned frame (plane at z=0, cavity
+    at z<0). For an open cavity the surface is single-valued in Z over XY,
+    so any XY location with two or more stacked points is through-wall
+    ghosting / multipath — the deeper (more-negative Z) one is the artifact
+    and the shallower (larger Z) one is the real surface.
+
+    O(n log n). Does not modify the input.
+    """
+    pts = np.asarray(pcd.points)
+    n = len(pts)
+    if n == 0:
+        return pcd
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    ix = np.floor(x / grid_res).astype(np.int64)
+    iy = np.floor(y / grid_res).astype(np.int64)
+    ix -= ix.min()
+    iy -= iy.min()
+    ny = int(iy.max()) + 1
+    cell_key = ix * ny + iy
+    # Sort by (cell_key ascending, z descending) so the first row of each
+    # cell-key group is its topmost point.
+    order = np.lexsort((-z, cell_key))
+    sorted_keys = cell_key[order]
+    _, first_of_group = np.unique(sorted_keys, return_index=True)
+    keep = np.sort(order[first_of_group])
+    removed = n - len(keep)
+    if verbose and removed > 0:
+        print(
+            f"  [topmost-per-cell @ {grid_res*1000:.1f}mm] removed {removed:,} "
+            f"under-surface pts ({100*removed/n:.1f}%), kept {len(keep):,}",
+            flush=True,
+        )
+    return pcd.select_by_index(keep.tolist())
+
+
 def build_cavity_heightmap(
     pcd: o3d.geometry.PointCloud,
     grid_res: float = 0.0005,
@@ -653,6 +865,156 @@ def print_volume_heightmap(v: dict) -> None:
         )
         if hole > 0:
             print(f"    max hole: {hole:.2f} mm²  ({v.get('max_hole_cells', 0)} cells)")
+
+
+def volume_heightmap_smooth(
+    pcd: o3d.geometry.PointCloud,
+    grid_res: float = 0.0005,
+    smooth_sigma_mm: float = 0.5,
+    morph_kernel: int = 3,
+    min_pts_per_cell: int = 1,
+    percentile: float = 50.0,
+    heightmap: dict | None = None,
+) -> dict:
+    """Smoothed-heightmap volume integral.
+
+    Integrates  Σ |z_smoothed(x, y)| · cell_area  over the cavity footprint.
+    Cell Z is the per-cell percentile from ``build_cavity_heightmap``;
+    interior gaps are sealed by morphological closing + opening with
+    neighbour-mean fill (same fill strategy as ``volume_heightmap``, which
+    agrees with Delaunay to within 0.2 mL on runs_5/runs_8); Z(x, y) is
+    then Gaussian-smoothed at ``smooth_sigma_mm``, clipped to stay strictly
+    inside the footprint (no bleeding across the rim).
+
+    Shape features ≳ ``smooth_sigma_mm`` survive, per-scan Z jitter
+    (noise std ≈ 0.3 mm at our setup) is averaged out. At σ = 0.5 mm a
+    1 mm paper dent keeps ≥ 85 % of its amplitude.
+
+    Args:
+        pcd: cropped cavity cloud (plane-aligned, cavity at z<0).
+        grid_res: XY cell size (m). Default 0.5 mm.
+        smooth_sigma_mm: Gaussian σ applied to Z(x, y) (mm).
+            0 = no smoothing, just fill + integrate (matches volume_heightmap).
+        morph_kernel: morphological closing+opening kernel size to seal small
+            gaps. Same semantics as volume_heightmap. Default 3.
+        min_pts_per_cell: cells with fewer points are demoted to holes.
+        percentile: Z percentile per cell before smoothing (50 = median).
+        heightmap: pre-built heightmap (from ``build_cavity_heightmap``) to
+            reuse; built internally if None.
+
+    Returns dict: m3 / L / mL / uL, n_cells (footprint), n_cells_occupied,
+        n_filled_cells, grid_res_mm, smooth_sigma_mm, morph_kernel,
+        coverage_pct, max_residual_mm (how much smoothing moved the raw
+        per-cell median — scalar QC), n_points.
+    """
+    from scipy import ndimage as _ndi
+
+    pts = np.asarray(pcd.points)
+    if len(pts) < 3:
+        raise ValueError(f"Need ≥3 points; got {len(pts)}")
+
+    if heightmap is None:
+        heightmap = build_cavity_heightmap(
+            pcd, grid_res=grid_res, percentile=percentile
+        )
+    z_grid = heightmap["z_grid"].copy()
+    occupied = heightmap["occupied"].copy()
+    count = heightmap["count"]
+    grid_res = float(heightmap["grid_res"])
+
+    # min_pts_per_cell: demote sparse cells to holes (fill may recover them).
+    if min_pts_per_cell > 1:
+        sparse = occupied & (count < min_pts_per_cell)
+        if sparse.any():
+            occupied &= ~sparse
+            z_grid[sparse] = np.nan
+
+    # Morphological close+open to seal small gaps (same idiom as volume_heightmap).
+    if morph_kernel > 0 and occupied.any():
+        struct = np.ones((morph_kernel, morph_kernel), dtype=bool)
+        closed = _ndi.binary_closing(occupied, structure=struct)
+        opened = _ndi.binary_opening(closed, structure=struct)
+        labeled, n_labels = _ndi.label(opened)
+        if n_labels > 0:
+            sizes = _ndi.sum(opened, labeled, range(1, n_labels + 1))
+            largest = int(np.argmax(sizes)) + 1
+            final_mask = labeled == largest
+        else:
+            final_mask = opened
+        newly_filled = final_mask & ~occupied
+        if newly_filled.any():
+            # Neighbour-mean fill: for each added cell, average Z over the
+            # kernel-sized window of surrounding occupied cells.
+            mean_z = _ndi.uniform_filter(
+                np.where(occupied, z_grid, 0.0), size=morph_kernel
+            )
+            w = _ndi.uniform_filter(occupied.astype(float), size=morph_kernel)
+            w = np.maximum(w, 1e-9)
+            z_grid = np.where(newly_filled, mean_z / w, z_grid)
+        footprint = final_mask
+    else:
+        footprint = occupied
+
+    n_filled = int((footprint & ~occupied).sum())
+
+    # NaN-safe Gaussian smoothing restricted to the footprint.
+    sigma_cells = float(smooth_sigma_mm) / (grid_res * 1000.0)
+    if sigma_cells > 0:
+        z_in = np.where(footprint, z_grid, 0.0)
+        z_in = np.nan_to_num(z_in, nan=0.0)
+        w_in = footprint.astype(float)
+        z_blur = _ndi.gaussian_filter(z_in, sigma=sigma_cells, mode="nearest")
+        w_blur = _ndi.gaussian_filter(w_in, sigma=sigma_cells, mode="nearest")
+        with np.errstate(invalid="ignore", divide="ignore"):
+            z_smoothed = np.where(footprint, z_blur / np.maximum(w_blur, 1e-9), np.nan)
+    else:
+        z_smoothed = np.where(footprint, z_grid, np.nan)
+
+    cell_area = grid_res * grid_res
+    vol_m3 = float(np.nansum(np.abs(z_smoothed[footprint])) * cell_area)
+
+    # Scalar QC: worst |smoothed − raw| over originally-occupied cells.
+    raw_z = heightmap["z_grid"]
+    if occupied.any():
+        delta = np.abs(z_smoothed[occupied] - raw_z[occupied])
+        finite = delta[np.isfinite(delta)]
+        max_residual_mm = float(finite.max() * 1000.0) if finite.size else 0.0
+    else:
+        max_residual_mm = 0.0
+
+    n_cells_footprint = int(footprint.sum())
+    n_cells_occupied = int(occupied.sum())
+    coverage_pct = 100.0 * n_cells_occupied / max(n_cells_footprint, 1)
+
+    return {
+        "m3": vol_m3,
+        "L": vol_m3 * 1_000.0,
+        "mL": vol_m3 * 1_000_000.0,
+        "uL": vol_m3 * 1_000_000_000.0,
+        "n_cells": n_cells_footprint,
+        "n_cells_occupied": n_cells_occupied,
+        "n_filled_cells": n_filled,
+        "grid_res_mm": grid_res * 1000.0,
+        "smooth_sigma_mm": float(smooth_sigma_mm),
+        "morph_kernel": int(morph_kernel),
+        "coverage_pct": float(coverage_pct),
+        "max_residual_mm": max_residual_mm,
+        "n_points": int(len(pts)),
+    }
+
+
+def print_volume_heightmap_smooth(v: dict) -> None:
+    print("  Volume (smoothed heightmap):")
+    print(f"    {v['m3']:.9f} m^3")
+    print(f"    {v['L']:.6f} L")
+    print(f"    {v['mL']:.4f} mL")
+    print(f"    {v['uL']:.2f} uL")
+    print(
+        f"    grid {v['grid_res_mm']:.2f} mm, σ {v['smooth_sigma_mm']:.2f} mm, "
+        f"{v['n_cells']:,} footprint cells "
+        f"({v['n_cells_occupied']:,} occupied + {v['n_filled_cells']:,} filled), "
+        f"coverage {v['coverage_pct']:.1f}%, max|Δz|={v['max_residual_mm']:.3f} mm"
+    )
 
 
 def _triangle_volume(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray) -> float:

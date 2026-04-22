@@ -37,13 +37,70 @@ from lib.viz import coord_frame, show
 from lib.volume import (
     build_closed_volume_mesh,
     cavity_qc,
+    cell_median_reject,
     cluster_largest,
+    keep_topmost_per_cell,
     mad_filter,
     print_cavity_qc,
     print_volume,
+    print_volume_heightmap_smooth,
+    reference_filter,
     verify_closed_mesh,
     volume_delaunay,
+    volume_heightmap_smooth,
 )
+
+
+def _compute_volume(largest, cfg) -> dict:
+    """Route to the volume method the config selects.
+
+    ``volume_heightmap_smooth`` (opt-in via ``volume.smooth_sigma_mm > 0``)
+    returns a superset-compatible dict. Callers that look up ``mL/m3/L/uL/
+    n_points`` keep working. Fields unique to each method (``n_triangles``
+    for Delaunay, ``n_filled_cells``/``max_residual_mm`` for smoothed) fall
+    through as 0 / None on the other branch.
+    """
+    if cfg.volume.smooth_sigma_mm > 0:
+        grid_res = cfg.volume.voxel_size if cfg.volume.voxel_size > 0 else 0.0005
+        return volume_heightmap_smooth(
+            largest,
+            grid_res=grid_res,
+            smooth_sigma_mm=cfg.volume.smooth_sigma_mm,
+            morph_kernel=cfg.volume.smooth_morph_kernel,
+            min_pts_per_cell=cfg.volume.min_pts_per_cell,
+        )
+    return volume_delaunay(largest)
+
+
+def _print_volume_result(v: dict) -> None:
+    """Dispatch to the right printer based on which method produced ``v``."""
+    if "smooth_sigma_mm" in v:
+        print_volume_heightmap_smooth(v)
+    else:
+        print_volume(v)
+
+
+def _load_reference_cavity(
+    path: str,
+) -> o3d.geometry.PointCloud | None:
+    """Load a saved reference cavity PLY. Returns None if path is empty
+    or the file is missing / unreadable (downstream silently skips the
+    filter in that case, the same as disabled)."""
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        print(f"[ref-filter] reference PLY not found: {p} — filter disabled", flush=True)
+        return None
+    try:
+        pcd = o3d.io.read_point_cloud(str(p))
+    except Exception as e:
+        print(f"[ref-filter] failed to read {p}: {e} — filter disabled", flush=True)
+        return None
+    if len(pcd.points) == 0:
+        print(f"[ref-filter] {p} is empty — filter disabled", flush=True)
+        return None
+    return pcd
 
 
 # Warn when the picked plane points diverge from a true plane by more than
@@ -197,16 +254,61 @@ def cmd_setup(args: argparse.Namespace) -> None:
     prior, prior_path = _resolve_seed_config(args)
 
     # Volume params: inherit from prior config if available (so --from seeds
-    # mad_k + volume_voxel), but CLI args override if explicitly provided.
+    # mad_k + volume_voxel + topmost_filter), but CLI args override if the
+    # user explicitly passed non-default values. dataclasses.replace keeps
+    # the inherited fields intact when overriding just one at a time.
+    import dataclasses as _dc
     if prior is not None:
         vol = prior.volume
-        # Override only if user explicitly passed non-default CLI values
         if args.volume_voxel != 0.001:
-            vol = VolumeParams(voxel_size=args.volume_voxel, mad_k=vol.mad_k, mad_neighbors=vol.mad_neighbors)
+            vol = _dc.replace(vol, voxel_size=args.volume_voxel)
         if args.mad_k != 0.0:
-            vol = VolumeParams(voxel_size=vol.voxel_size, mad_k=args.mad_k, mad_neighbors=vol.mad_neighbors)
+            vol = _dc.replace(vol, mad_k=args.mad_k)
+        if args.no_mad:
+            vol = _dc.replace(vol, mad_k=0.0)
+        if args.topmost_filter:
+            vol = _dc.replace(vol, topmost_filter=True, topmost_grid_res=args.topmost_grid_res)
+        if args.cell_median_reject_tol > 0:
+            vol = _dc.replace(
+                vol,
+                cell_median_reject_tol=args.cell_median_reject_tol,
+                cell_median_reject_grid_res=args.cell_median_reject_grid_res,
+            )
+        if args.reference_filter_ply:
+            vol = _dc.replace(
+                vol,
+                reference_filter_ply=args.reference_filter_ply,
+                reference_filter_tol=args.reference_filter_tol,
+                reference_filter_icp=not args.reference_filter_no_icp,
+                reference_filter_icp_threshold=args.reference_filter_icp_threshold,
+                reference_filter_enabled=not args.no_reference_filter,
+            )
+        elif args.reference_filter_no_icp:
+            # Override just the icp flag without touching the inherited ply/tol.
+            vol = _dc.replace(vol, reference_filter_icp=False)
+        if args.no_reference_filter:
+            # Master-switch override — skip the whole ref-filter step
+            # regardless of inherited ply/icp/tol settings.
+            vol = _dc.replace(vol, reference_filter_enabled=False)
+        if args.smooth_sigma_mm != 0.0:
+            vol = _dc.replace(vol, smooth_sigma_mm=args.smooth_sigma_mm)
+        if args.no_smooth:
+            vol = _dc.replace(vol, smooth_sigma_mm=0.0)
     else:
-        vol = VolumeParams(voxel_size=args.volume_voxel, mad_k=args.mad_k)
+        vol = VolumeParams(
+            voxel_size=args.volume_voxel,
+            mad_k=args.mad_k,
+            topmost_filter=args.topmost_filter,
+            topmost_grid_res=args.topmost_grid_res,
+            cell_median_reject_tol=args.cell_median_reject_tol,
+            cell_median_reject_grid_res=args.cell_median_reject_grid_res,
+            reference_filter_ply=args.reference_filter_ply,
+            reference_filter_tol=args.reference_filter_tol,
+            reference_filter_icp=not args.reference_filter_no_icp,
+            reference_filter_icp_threshold=args.reference_filter_icp_threshold,
+            reference_filter_enabled=not args.no_reference_filter,
+            smooth_sigma_mm=0.0 if args.no_smooth else args.smooth_sigma_mm,
+        )
 
     cfg = CalibConfig(
         strategy=args.strategy,
@@ -352,6 +454,38 @@ def cmd_setup(args: argparse.Namespace) -> None:
     cropped = aligned_final.crop(o3d.geometry.AxisAlignedBoundingBox(bounds[0], bounds[1]))
     print(f"After crop: {len(cropped.points)} points")
 
+    # Topmost-per-cell filter: drops through-wall / multipath ghosts that
+    # sit under the real cavity surface. Runs here (after crop, before
+    # DBSCAN tune) so the operator sees the cleaned cloud in the DBSCAN
+    # tuner and the same cleaned cloud feeds cluster_largest + volume.
+    if cfg.volume.topmost_filter:
+        cropped = keep_topmost_per_cell(
+            cropped, grid_res=cfg.volume.topmost_grid_res
+        )
+    # Cell-median reject: kills anything > tol from the local median Z
+    # per cell. Preserves small legitimate features (papers, dents) up
+    # to ±tol, strips multipath ghosts and spikes beyond it.
+    if cfg.volume.cell_median_reject_tol > 0:
+        cropped = cell_median_reject(
+            cropped,
+            grid_res=cfg.volume.cell_median_reject_grid_res,
+            tol=cfg.volume.cell_median_reject_tol,
+        )
+    # Reference-based filter: match the cropped cloud against a saved
+    # reference cavity PLY, optionally ICP-align first, drop points too
+    # far from any reference point. Preserves features ≤ tol, kills
+    # multipath / bridged-artifact noise beyond it. Skipped when either
+    # reference_filter_enabled is False or the PLY path is empty/missing.
+    if cfg.volume.reference_filter_enabled:
+        ref_pcd = _load_reference_cavity(cfg.volume.reference_filter_ply)
+        if ref_pcd is not None:
+            cropped = reference_filter(
+                cropped, ref_pcd,
+                tol=cfg.volume.reference_filter_tol,
+                icp_align=cfg.volume.reference_filter_icp,
+                icp_threshold=cfg.volume.reference_filter_icp_threshold,
+            )
+
     # Safety offset: how far below the plane does the crop actually start?
     # crop_max[2] is in metres and should be negative (cavity is at z<0).
     plane_margin_mm = -1000.0 * float(cfg.crop_max[2])
@@ -397,8 +531,8 @@ def cmd_setup(args: argparse.Namespace) -> None:
 
     # 6. volume
     print("\n--- volume ---")
-    v = volume_delaunay(largest)
-    print_volume(v)
+    v = _compute_volume(largest, cfg)
+    _print_volume_result(v)
 
     # 6.5. QC diagnostics + section profile (non-reporting; just show them)
     qc = cavity_qc(largest, plane_z=0.0)
@@ -516,6 +650,26 @@ def cmd_measure(args: argparse.Namespace) -> None:
     )
     print(f"After plane+crop: {len(aligned_cropped.points)} points")
 
+    if cfg.volume.topmost_filter:
+        aligned_cropped = keep_topmost_per_cell(
+            aligned_cropped, grid_res=cfg.volume.topmost_grid_res
+        )
+    if cfg.volume.cell_median_reject_tol > 0:
+        aligned_cropped = cell_median_reject(
+            aligned_cropped,
+            grid_res=cfg.volume.cell_median_reject_grid_res,
+            tol=cfg.volume.cell_median_reject_tol,
+        )
+    if cfg.volume.reference_filter_enabled:
+        _ref = _load_reference_cavity(cfg.volume.reference_filter_ply)
+        if _ref is not None:
+            aligned_cropped = reference_filter(
+                aligned_cropped, _ref,
+                tol=cfg.volume.reference_filter_tol,
+                icp_align=cfg.volume.reference_filter_icp,
+                icp_threshold=cfg.volume.reference_filter_icp_threshold,
+            )
+
     if len(aligned_cropped.points) < 10:
         print(
             "\n[!] Cropped cloud is empty or nearly so. The merged cloud does not\n"
@@ -540,8 +694,14 @@ def cmd_measure(args: argparse.Namespace) -> None:
     if cfg.volume.mad_k > 0:
         largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
 
-    v = volume_delaunay(largest)
-    print_volume(v)
+    if args.save_reference:
+        ref_path = Path(args.save_reference)
+        ref_path.parent.mkdir(parents=True, exist_ok=True)
+        o3d.io.write_point_cloud(str(ref_path), largest)
+        print(f"[ref-save] wrote cleaned cavity ({len(largest.points):,} pts) → {ref_path}", flush=True)
+
+    v = _compute_volume(largest, cfg)
+    _print_volume_result(v)
 
     qc = cavity_qc(largest, plane_z=0.0)
     print_cavity_qc(qc)
@@ -568,6 +728,19 @@ def cmd_measure(args: argparse.Namespace) -> None:
     print(f"\n[cache] saved result → {saved_to}")
 
     if args.show:
+        # Window 1: the point cloud that feeds the Delaunay integral.
+        # Painted green so it's visually distinct from the blue closed mesh.
+        cloud_disp = copy.deepcopy(largest)
+        cloud_disp.normals = o3d.utility.Vector3dVector()
+        cloud_disp.paint_uniform_color([0.20, 0.85, 0.30])
+        show(
+            cloud_disp,
+            window_name=(
+                f"{Path(args.run).name}: cavity point cloud ({len(largest.points):,} pts) "
+                f"— close to see closed mesh"
+            ),
+        )
+        # Window 2: the watertight closed-volume mesh (blue).
         closed_mesh = build_closed_volume_mesh(largest, plane_z=0.0)
         closed_mesh.paint_uniform_color([0.25, 0.55, 0.95])
         show(
@@ -630,6 +803,31 @@ def _measure_one(
     aligned = copy.deepcopy(merged).transform(cfg.plane_T)
     aabb = o3d.geometry.AxisAlignedBoundingBox(cfg.crop_min, cfg.crop_max)
     cropped = aligned.crop(aabb)
+    if cfg.volume.topmost_filter and len(cropped.points) > 0:
+        cropped = keep_topmost_per_cell(
+            cropped, grid_res=cfg.volume.topmost_grid_res, verbose=False
+        )
+    if cfg.volume.cell_median_reject_tol > 0 and len(cropped.points) > 0:
+        cropped = cell_median_reject(
+            cropped,
+            grid_res=cfg.volume.cell_median_reject_grid_res,
+            tol=cfg.volume.cell_median_reject_tol,
+            verbose=False,
+        )
+    if (
+        cfg.volume.reference_filter_enabled
+        and cfg.volume.reference_filter_ply
+        and len(cropped.points) > 0
+    ):
+        _ref = _load_reference_cavity(cfg.volume.reference_filter_ply)
+        if _ref is not None:
+            cropped = reference_filter(
+                cropped, _ref,
+                tol=cfg.volume.reference_filter_tol,
+                icp_align=cfg.volume.reference_filter_icp,
+                icp_threshold=cfg.volume.reference_filter_icp_threshold,
+                verbose=False,
+            )
     if len(cropped.points) < 10:
         row = {
             "volume_mL": float("nan"),
@@ -663,7 +861,7 @@ def _measure_one(
     if cfg.volume.mad_k > 0:
         largest = mad_filter(largest, k=cfg.volume.mad_k, n_neighbors=cfg.volume.mad_neighbors)
 
-    v = volume_delaunay(largest)
+    v = _compute_volume(largest, cfg)
     qc = cavity_qc(largest, plane_z=0.0)
     sections = section_areas(largest, cfg.section_z_levels_mm)
     row = {
@@ -677,6 +875,10 @@ def _measure_one(
         "plane_residual_mm": cfg.plane_fit_residual_mm,
         "cavity_qc": qc,
         "section_areas_m2": {str(k): v2 for k, v2 in sections.items()},
+        "volume_method": "smoothed" if "smooth_sigma_mm" in v else "delaunay",
+        "smooth_sigma_mm": v.get("smooth_sigma_mm"),
+        "n_filled_cells": v.get("n_filled_cells"),
+        "max_residual_mm": v.get("max_residual_mm"),
     }
     save_cached_result(run_dir, cfg, row, config_path=config_path)
     return {**row, "_cache": "miss"}
@@ -766,6 +968,7 @@ def cmd_compare(args: argparse.Namespace) -> None:
         "icp_mean_fitness", "icp_mean_rmse",
         "status",
         "plane_residual_mm",
+        "volume_method", "smooth_sigma_mm", "n_filled_cells", "max_residual_mm",
     ]
     qc_columns = [
         "coverage_pct", "max_hole_mm2", "rim_density_per_mm2",
@@ -982,6 +1185,55 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Voxel size for volume computation (m); 0 = full-res. Default 1 mm (same as ICP).")
     s.add_argument("--mad-k", type=float, default=0.0,
                    help="MAD spike filter threshold. 0=disabled, 3.0=mild, 2.5=moderate. Default 0.")
+    s.add_argument("--no-mad", action="store_true", default=False,
+                   help="Master switch: force MAD off (mad_k=0.0) regardless of the "
+                        "inherited prior's mad_k value. Saved to YAML.")
+    s.add_argument("--topmost-filter", action="store_true", default=False,
+                   help="After crop and before DBSCAN, keep only the topmost (max-Z) "
+                        "point per XY grid cell. Drops through-wall/multipath ghosts "
+                        "under the real cavity surface. Saved into the YAML so measure "
+                        "and compare replay the same filter.")
+    s.add_argument("--topmost-grid-res", type=float, default=0.0005,
+                   help="XY cell size (m) for the topmost-per-cell filter. Default 0.5 mm.")
+    s.add_argument("--cell-median-reject-tol", type=float, default=0.0,
+                   help="Per-cell Z-outlier tolerance (m). 0 = disabled. 0.002 (2 mm) "
+                        "kills multipath ghosts + spikes while preserving sub-mm papers / "
+                        "dents. Applied right after crop, before DBSCAN. Saved to YAML.")
+    s.add_argument("--cell-median-reject-grid-res", type=float, default=0.001,
+                   help="XY cell size (m) for the cell-median-reject filter. Default 1 mm.")
+    s.add_argument("--reference-filter-ply", default="",
+                   help="Path to a reference cavity PLY. If set, after crop the cloud "
+                        "is matched against the reference (optional ICP) and points "
+                        "farther than --reference-filter-tol from any reference point "
+                        "are dropped. Preserves features up to tol, kills multipath "
+                        "ghosts beyond it. Saved to YAML. '' = disabled.")
+    s.add_argument("--reference-filter-tol", type=float, default=0.002,
+                   help="Distance tolerance (m) for the reference filter. Default 2 mm.")
+    s.add_argument("--reference-filter-no-icp", action="store_true", default=False,
+                   help="Disable the ICP alignment step of the reference filter "
+                        "(useful if input and reference are already in the same frame).")
+    s.add_argument("--reference-filter-icp-threshold", type=float, default=0.005,
+                   help="ICP correspondence threshold (m) for reference-filter alignment. "
+                        "Default 5 mm; loosen for larger session-to-session drifts.")
+    s.add_argument("--no-reference-filter", action="store_true", default=False,
+                   help="Master switch: skip the reference-filter step entirely, "
+                        "regardless of inherited ply/icp/tol settings. Saved to YAML "
+                        "as reference_filter_enabled: false so measure and compare "
+                        "also skip it.")
+    s.add_argument("--smooth-sigma-mm", type=float, default=0.0,
+                   help="If >0, switch volume integration from Delaunay to the "
+                        "smoothed-heightmap method (volume_heightmap_smooth) with "
+                        "Gaussian σ = this value in mm. Removes the per-cell Z "
+                        "jitter visible on zoom. TRADE-OFF: single-paper Cohen d "
+                        "drops ~40 % (3.45 → 2.10 on runs_5 vs runs_6), double-"
+                        "paper Cohen d is essentially unchanged (11.74 → 10.14). "
+                        "Scan-count-driven volume gap (8 vs 24 scans) is NOT fixed "
+                        "by smoothing — that's real missing wall coverage. "
+                        "Saved to YAML. Default 0 (Delaunay).")
+    s.add_argument("--no-smooth", action="store_true", default=False,
+                   help="Master switch: force smoothed-heightmap off "
+                        "(smooth_sigma_mm=0, i.e. use volume_delaunay) regardless "
+                        "of the inherited prior's smooth_sigma_mm value. Saved to YAML.")
     _add_icp_args(s)
     s.set_defaults(func=cmd_setup)
 
@@ -996,6 +1248,10 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--show", action="store_true", help="Pop a final window with the measured cavity")
     m.add_argument("--recompute", action="store_true",
                    help="Ignore cached result in {run_dir}/.volumen_cache/ and re-measure")
+    m.add_argument("--save-reference", default="",
+                   help="Path to a PLY file to write the final cavity cloud (after "
+                        "DBSCAN + MAD, before Delaunay) so it can be used as the "
+                        "reference for --reference-filter-ply on future runs.")
     m.set_defaults(func=cmd_measure)
 
     # compare — batch over multiple runs × strategy × icp on/off
