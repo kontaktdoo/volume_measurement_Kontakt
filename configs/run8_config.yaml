@@ -42,7 +42,7 @@ plane_transform:
 plane_fit_residual_mm: 0.07218230463642754
 crop_min:
 - -0.03299998492002487
-- -0.10669998824596405
+- -0.10619997978210449
 - -0.032499998807907104
 crop_max:
 - 0.03460001200437546
@@ -55,15 +55,26 @@ icp:
   max_iteration: 200
   enabled: false
 dbscan:
-  eps: 0.003000000026077032
+  eps: 0.004000000189989805
   min_points: 10
   eps_auto: false
   eps_auto_mult: 2.0
 volume:
   voxel_size: 0.001
-  mad_k: 0.0
+  mad_k: 3.0
   mad_neighbors: 30
   min_pts_per_cell: 1
+  topmost_filter: false
+  topmost_grid_res: 0.0005
+  cell_median_reject_tol: 0.0
+  cell_median_reject_grid_res: 0.001
+  reference_filter_enabled: true
+  reference_filter_ply: configs/ref_cavity_r5_run1.ply
+  reference_filter_tol: 0.002
+  reference_filter_icp: true
+  reference_filter_icp_threshold: 0.005
+  smooth_sigma_mm: 0.0
+  smooth_morph_kernel: 3
 section_z_levels_mm:
 - -2.0
 - -5.0

@@ -39,6 +39,7 @@ plane_transform:
   - 0.0
   - 0.0
   - 1.0
+plane_fit_residual_mm: null
 crop_min:
 - -0.03249999135732651
 - -0.09279999881982803
@@ -60,5 +61,21 @@ dbscan:
   eps_auto_mult: 2.0
 volume:
   voxel_size: 0.001
-  mad_k: 2.0
+  mad_k: 3.0
   mad_neighbors: 30
+  min_pts_per_cell: 1
+  topmost_filter: false
+  topmost_grid_res: 0.0005
+  cell_median_reject_tol: 0.0
+  cell_median_reject_grid_res: 0.001
+  reference_filter_enabled: true
+  reference_filter_ply: configs/ref_cavity_r5_run1.ply
+  reference_filter_tol: 0.002
+  reference_filter_icp: true
+  reference_filter_icp_threshold: 0.005
+section_z_levels_mm:
+- -2.0
+- -5.0
+- -10.0
+- -15.0
+- -20.0
