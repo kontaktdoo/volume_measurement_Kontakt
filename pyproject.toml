@@ -2,14 +2,27 @@
 name = "volumen"
 version = "0.1.0"
 description = "Cylindrical-mould cavity volume measurement from multi-view 3D scans"
+readme = "README.md"
 requires-python = ">=3.11,<3.13"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Kontakt d.o.o." },
+]
+keywords = ["point-cloud", "3d-scanning", "volume-measurement", "photoneo", "open3d"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Intended Audience :: Manufacturing",
+]
 dependencies = [
     "open3d>=0.19.0",
     "numpy>=1.26",
     "scipy>=1.11",
     "pyyaml>=6.0",
     "matplotlib>=3.8",
-    "pyqt6>=6.6",
 ]
 
 [tool.uv]
