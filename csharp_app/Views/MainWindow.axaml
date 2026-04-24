@@ -1,0 +1,167 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:KontaktVolumen.ViewModels"
+        xmlns:m="using:KontaktVolumen.Models"
+        xmlns:svg="clr-namespace:Avalonia.Svg.Skia;assembly=Avalonia.Svg.Skia"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="1280" d:DesignHeight="800"
+        x:Class="KontaktVolumen.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="Kontakt Volumen — Mould cavity measurement"
+        Width="1280" Height="820"
+        MinWidth="1000" MinHeight="640">
+
+    <Design.DataContext>
+        <vm:MainWindowViewModel/>
+    </Design.DataContext>
+
+    <Window.Styles>
+        <Style Selector="Button.primary">
+            <Setter Property="Background" Value="#16477E"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Padding" Value="14 8"/>
+            <Setter Property="CornerRadius" Value="6"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="#1E5AA0"/>
+        </Style>
+        <Style Selector="Border.card">
+            <Setter Property="Background" Value="#FAFAFA"/>
+            <Setter Property="BorderBrush" Value="#E0E0E0"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="16"/>
+        </Style>
+        <Style Selector="TextBlock.h1">
+            <Setter Property="FontSize" Value="22"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="#16477E"/>
+        </Style>
+        <Style Selector="TextBlock.h2">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="#333"/>
+        </Style>
+    </Window.Styles>
+
+    <Grid RowDefinitions="Auto,*,Auto" Background="#FFFFFF">
+
+        <!-- HEADER: logo + title -->
+        <Border Grid.Row="0" Background="#FFFFFF" BorderBrush="#16477E" BorderThickness="0,0,0,2" Padding="20 14">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+                <svg:Svg Grid.Column="0" Path="avares://KontaktVolumen/Assets/kontakt_logo.svg"
+                         Height="52" Width="130"/>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="18 0 0 0">
+                    <TextBlock Classes="h1" Text="Kontakt Volumen"/>
+                    <TextBlock Foreground="#666" FontSize="12"
+                               Text="Cylindrical glass-mould cavity measurement from multi-view 3D scans"/>
+                </StackPanel>
+                <Border Grid.Column="2" Background="#F3F7FC" CornerRadius="6" Padding="12 8" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <TextBlock Text="📦 Volume:" VerticalAlignment="Center" Foreground="#333"/>
+                        <TextBlock Text="{Binding VolumeResult, FallbackValue=—}"
+                                   FontWeight="Bold" FontSize="18"
+                                   Foreground="#16477E" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- BODY -->
+        <Grid Grid.Row="1" ColumnDefinitions="340,*" Margin="16">
+
+            <!-- LEFT: step controls -->
+            <Border Grid.Column="0" Classes="card" Margin="0 0 12 0">
+                <ScrollViewer>
+                <StackPanel Spacing="12">
+
+                    <TextBlock Classes="h2" Text="1. Input"/>
+                    <StackPanel Spacing="6">
+                        <Button Content="Pick scans folder…" HorizontalAlignment="Stretch"
+                                Command="{Binding PickScansFolderCommand}"/>
+                        <TextBlock Text="{Binding ScansFolder, FallbackValue=(no folder selected)}"
+                                   Foreground="#555" FontSize="11" TextWrapping="Wrap"/>
+                    </StackPanel>
+
+                    <TextBlock Classes="h2" Text="2. Config YAML" Margin="0 6 0 0"/>
+                    <TextBox Text="{Binding ConfigPath}"/>
+
+                    <TextBlock Classes="h2" Text="3. Pipeline steps" Margin="0 6 0 0"/>
+                    <ItemsControl ItemsSource="{Binding Steps}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate DataType="m:PipelineStep">
+                                <Border Margin="0 0 0 6" Padding="10" CornerRadius="6"
+                                        BorderBrush="#E0E0E0" BorderThickness="1" Background="White">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{Binding Description}" Foreground="#666"
+                                                   FontSize="10" TextWrapping="Wrap"/>
+                                        <Button Content="Run step"
+                                                HorizontalAlignment="Right" Margin="0 4 0 0" FontSize="11"
+                                                Command="{Binding $parent[ItemsControl].((vm:MainWindowViewModel)DataContext).RunStepCommand}"
+                                                CommandParameter="{Binding}"/>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Button Classes="primary" Content="▶  Run full pipeline" HorizontalAlignment="Stretch"
+                            Margin="0 8 0 0" IsEnabled="{Binding !IsBusy}"
+                            Command="{Binding RunFullPipelineCommand}"/>
+                </StackPanel>
+                </ScrollViewer>
+            </Border>
+
+            <!-- RIGHT: viewer + log -->
+            <Grid Grid.Column="1" RowDefinitions="*,Auto,200">
+
+                <!-- Image viewer -->
+                <Border Grid.Row="0" Classes="card" Padding="0">
+                    <Grid>
+                        <Image Source="{Binding ArtifactImage}"
+                               Stretch="Uniform" StretchDirection="Both"/>
+                        <TextBlock IsVisible="{Binding ArtifactImage, Converter={x:Static ObjectConverters.IsNull}}"
+                                   Text="Pick a scans folder and run a step to see its output here."
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#BBB"/>
+                    </Grid>
+                </Border>
+
+                <!-- Status bar -->
+                <Border Grid.Row="1" Background="#F3F7FC" Padding="10 6" Margin="0 10 0 6" CornerRadius="4">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0" Text="{Binding StatusText}" VerticalAlignment="Center" Foreground="#16477E"/>
+                        <ProgressBar Grid.Column="1" IsIndeterminate="{Binding IsBusy}"
+                                     IsVisible="{Binding IsBusy}" Width="150"/>
+                    </Grid>
+                </Border>
+
+                <!-- Log -->
+                <Border Grid.Row="2" Classes="card" Padding="0">
+                    <Grid RowDefinitions="Auto,*">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="10 8 10 4">
+                            <TextBlock Classes="h2" Text="Log"/>
+                            <Button Grid.Column="1" Content="Clear" FontSize="11"
+                                    Command="{Binding ClearLogCommand}"/>
+                        </Grid>
+                        <ScrollViewer Grid.Row="1">
+                            <TextBox Text="{Binding LogText}" IsReadOnly="True"
+                                     FontFamily="monospace" FontSize="11"
+                                     BorderThickness="0" Background="Transparent"
+                                     TextWrapping="NoWrap" AcceptsReturn="True"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+
+            </Grid>
+        </Grid>
+
+        <!-- FOOTER -->
+        <Border Grid.Row="2" Background="#16477E" Padding="16 6">
+            <TextBlock Foreground="#CFE1F5" FontSize="10"
+                       Text="Kontakt d.o.o.  —  volumen pipeline demo  —  Creative Commons BY-NC 4.0"/>
+        </Border>
+    </Grid>
+</Window>

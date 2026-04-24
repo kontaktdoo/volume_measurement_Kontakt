@@ -1,0 +1,11 @@
+# .NET build output
+bin/
+obj/
+
+# Rider / VS Code
+.idea/
+.vs/
+*.user
+
+# Demo outputs
+demo/out/
