@@ -3,7 +3,7 @@
 Cavity volume measurement of cylindrical glass-mold halves from multi-view 3D
 scans captured by a scanner mounted on an ABB robot.
 
-Each run is a set of 10 scans of the same mould from 10 different robot poses,
+Each run is a set of 8–24 scans of the same mould from different robot poses,
 stored as PLYs in a run folder. Scans can be expressed in two coordinate
 frames depending on the scanner's output mode:
 
@@ -12,6 +12,17 @@ frames depending on the scanner's output mode:
   input.
 - **camera frame** (`cam_scN.ply`) — raw scanner output. Used by the
   (not-yet-implemented) robot-kinematics path as a cross-check.
+
+## Sample data not included
+
+The scan datasets (`runs_1`, `runs_5`, `runs_8_vertical_cam`, etc.) used
+to develop and validate this pipeline are **not** redistributed with the
+code. YAML configs under `configs/` and documentation under `docs/` refer
+to a sibling directory `../20260414_sve/` that external users won't have.
+Bring your own `mark_scN.ply` scans; run `volumen setup` once per mould
+to produce a matching config (plane points + crop + DBSCAN + reference
+cavity). The pipeline itself works on any marker-plate PLY input from
+compatible scanners.
 
 ## Install
 
@@ -23,7 +34,7 @@ uv sync
 ```
 
 Python 3.11+ is pulled automatically. Dependencies: `open3d`, `numpy`,
-`scipy`, `pyyaml`, `matplotlib`, `pyqt6`.
+`scipy`, `pyyaml`, `matplotlib`.
 
 ## Typical workflow
 
@@ -269,3 +280,31 @@ volumen/
 
 See AGENTS.md for the pitfalls we hit getting here and conventions for
 extending the project.
+
+## License
+
+Copyright © Kontakt d.o.o.
+
+Released under the **Creative Commons Attribution-NonCommercial 4.0
+International (CC BY-NC 4.0)** license. See [`LICENSE`](LICENSE) for the
+full legal code, or the canonical summary at
+<https://creativecommons.org/licenses/by-nc/4.0/>.
+
+You may copy, modify, and redistribute this code and its accompanying
+documentation provided that:
+
+1. **Attribution** — you credit Kontakt d.o.o. and link back to this
+   repository.
+2. **NonCommercial** — you do not use the material for commercial
+   purposes.
+
+Note that CC BY-NC is **not** an OSI-approved open-source license because
+of the non-commercial restriction; we use "source-available" as a more
+accurate term. For commercial licensing inquiries, contact Kontakt d.o.o.
+
+## Acknowledgements
+
+This project was developed as part of a Croatian national research grant
+(aktivnost A3) by Kontakt d.o.o. Third-party dependencies retain their
+own licenses: Open3D (Apache-2.0), NumPy/SciPy (BSD), PyYAML (MIT),
+Matplotlib (PSF-like).

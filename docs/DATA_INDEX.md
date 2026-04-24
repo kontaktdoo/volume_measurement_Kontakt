@@ -1,5 +1,14 @@
 # Data index — 20260414_sve
 
+> **Note for external users**: the scan dataset described here is not
+> redistributed with this repository. It lives outside the repo at
+> `../20260414_sve/` and is available to the original authors for
+> development and validation. Paths in this document describe the
+> internal dataset layout for reproducibility of the reported numbers.
+> To use the pipeline on your own scans, bring your own `mark_scN.ply`
+> files and run `volumen setup` to produce a matching config. See the
+> main [README](../README.md) for the public-facing workflow.
+
 All scan data lives under `../20260414_sve/` relative to the volumen project
 root. Each `runs_N/` folder is one measurement **session** (same physical
 setup: plate, workpiece, robot program). Each `runM/` inside a session is one
@@ -189,6 +198,24 @@ and renamed to match the pipeline convention). 11 runs total; 8-scan,
 
 - `configs/ref_cavity_r5_run1.ply` — 89,101 pts, z ∈ [−31.17, −0.90] mm,
   extracted from `runs_5/run1`'s cleaned cavity.
+
+> The reference PLY is **not shipped in the public repository** (the file
+> captures a specific 3D mould geometry). When cloning from GitHub,
+> `configs/ref_cavity_r5_run1.ply` will be missing. The pipeline handles
+> this gracefully: `reference_filter` prints a "PLY not found — filter
+> disabled" warning and continues without the reference-shape prior.
+>
+> To regenerate the reference for your mould, run `measure` on a clean,
+> high-scan-count capture with `--save-reference`:
+>
+> ```bash
+> uv run python volumen.py measure \
+>     --run ../my_dataset/run1 \
+>     --config configs/my_config.yaml \
+>     --save-reference configs/my_reference.ply
+> ```
+>
+> Then point `reference_filter_ply` in the YAML at the new file.
 
 ---
 

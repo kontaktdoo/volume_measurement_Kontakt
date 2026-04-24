@@ -1,9 +1,9 @@
 # Possible improvements for the volumen pipeline
 
-Compiled 2026-04-17 from analysis of external scripts in
-`/home/matkok/Projects/volume_measurement/` (calculate-volume-k.py,
-volume-calc3k3.py, volume-calc3k4.py, volume-calc3.py) and from lessons
-learned during the runs_1/runs_2 measurement sessions.
+Compiled 2026-04-17 from analysis of an earlier reference implementation
+(`calculate-volume-k.py`, `volume-calc3k3.py`, `volume-calc3k4.py`,
+`volume-calc3.py`) and from lessons learned during the runs_1/runs_2
+measurement sessions.
 
 Each section describes a technique we don't currently use, why it matters,
 where the reference implementation lives, and what it would take to
